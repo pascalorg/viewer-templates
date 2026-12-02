@@ -7,6 +7,9 @@ export default defineConfig({
   testDir: 'tests',
   timeout: 30_000,
   retries: process.env.CI ? 1 : 0,
+  // One worker on CI: the scenes render in software there, so a second worker only competes for
+  // the CPU (a browser timed out starting up while another rendered) and finishes no sooner.
+  workers: process.env.CI ? 1 : undefined,
   reporter: process.env.CI ? 'github' : 'list',
   webServer: {
     command: `npx vite preview --port ${port} --strictPort`,
