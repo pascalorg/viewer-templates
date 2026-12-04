@@ -5,7 +5,9 @@ import * as THREE from 'three'
 import { type Area, domainOf, type FieldKind, type HomeDevice } from './entities'
 import { useHass } from './hass/connection'
 import { HomeEffects, type PinRefs } from './HomeEffects'
+import { HomeAssistantLogo } from './HomeAssistantLogo'
 import { HomePanel } from './HomePanel'
+import { HomeSignIn, useSplashFade } from './Splash'
 import { anchorOf, type EntityInfo, entityInfos, type Link, linkHome, type LinkReport, wantsOf } from './link/match'
 import { formatReport } from './link/report'
 import { type GraphNodes, polygonOf, readThings, type Room, type Thing } from './link/scene'
@@ -26,6 +28,14 @@ const QUIET_KINDS: ReadonlySet<string> = new Set(['thermostat', 'keypad', 'plug'
 /** What the plan leaves out, as the lab has none: the ceilings over every room (the fans and lights
     hung from them still draw), and the editor's start marker. */
 const HIDDEN_KINDS: ReadonlySet<string> = new Set(['ceiling', 'ceiling-grid', 'spawn'])
+/** On a floor without rooms (the roof) the ceilings draw, as Pascal's dollhouse keeps them there. */
+const HIDDEN_ON_ROOF: ReadonlySet<string> = new Set(['spawn'])
+
+/** Whether a level has rooms (zones): picking one opens it from above, without its ceilings. */
+function levelHasRooms(nodes: ViewerSource['nodes'], levelId: string): boolean {
+  return Object.values(nodes as Record<string, { type?: string; parentId?: string | null } | undefined>)
+    .some((node) => node?.type === 'zone' && node.parentId === levelId)
+}
 
 /**
  * Answers the visitor gave, kept in this browser per project and Home Assistant, in the viewer's one
@@ -226,23 +236,21 @@ export function useHomeLayer({ projectId, source, ready }: { projectId: string; 
   }
 }
 
-/** Inside the viewer's canvas: the wireframe over all but the linked items and the picked room, and their effects. */
-export function HomeScene({ home, pins, selected, layer, onPress, room = null, ready = true, onWarmed }: {
+/** Inside the viewer's canvas: the see-through walls, the picked room's outline, and the devices' effects. */
+export function HomeScene({ home, pins, selected, layer, onPress, room = null }: {
   home: HomeLayer
   pins: PinRefs
   selected: string | null
   layer: FieldKind | null
   onPress: (entityId: string) => void
-  /** The room picked in the explore panel: it develops into its own colours. */
+  /** The room picked in the explore panel: outlined on its floor. */
   room?: string | null
-  /** Whether the viewer has finished loading the scene (and draws it as it will from now on). */
-  ready?: boolean
-  /** Called once the room view's materials are built, after the scene is ready. */
-  onWarmed?: () => void
 }) {
+  const levelId = useViewer((s) => s.selection.levelId)
+  const onRoof = levelId != null && !levelHasRooms(home.source.nodes, levelId)
   return (
     <>
-      <HomeNoir hide={HIDDEN_KINDS} keep={home.kept} onWarmed={onWarmed} ready={ready} room={room} source={home.source} />
+      <HomeNoir hide={onRoof ? HIDDEN_ON_ROOF : HIDDEN_KINDS} keep={home.kept} room={room} source={home.source} />
       {home.connected && <HomeEffects devices={home.devices} areas={home.areas} entities={home.entities} layer={layer} floorY={FLOOR_Y} pins={pins} selected={selected} onPress={onPress} />}
     </>
   )
@@ -272,8 +280,8 @@ export function HomeOverlay({ home, title, owner = null, pins, selected, layer, 
     <>
       {/* the project and its author on the left: in the devices panel once connected, on their own before */}
       {!home.connected && (
-        <div className="pointer-events-auto absolute top-4 left-4 z-30 grid max-w-[min(20rem,calc(100vw-2rem))] gap-1 rounded-2xl border border-border/60 bg-background/90 px-4 py-3 shadow-lg backdrop-blur">
-          <b className="font-semibold leading-snug">{title}</b>
+        <div data-label-avoid className="pointer-events-auto absolute top-4 left-4 z-30 grid max-w-[min(20rem,calc(100vw-2rem))] gap-1 rounded-2xl border border-border/60 bg-background/90 px-4 py-3 shadow-lg backdrop-blur">
+          <b className="flex items-center gap-2 font-semibold leading-snug"><HomeAssistantLogo /><span className="min-w-0">{title}</span></b>
           {owner && <span className="truncate font-mono text-[10px] text-muted-foreground">By {owner}</span>}
         </div>
       )}
@@ -293,52 +301,22 @@ export function HomeOverlay({ home, title, owner = null, pins, selected, layer, 
 }
 
 function ConnectCard({ home }: { home: HomeLayer }) {
-  const { status, error, hassUrl, signIn, disconnect } = useHass()
-  const [address, setAddress] = useState(hassUrl)
-  useEffect(() => setAddress(hassUrl), [hassUrl])
-  const busy = status === 'redirecting' || status === 'connecting'
+  const disconnect = useHass((s) => s.disconnect)
   const linked = home.links.filter((l) => l.thingId).length
-
-  if (home.connected) {
-    return (
-      <div className="pointer-events-auto absolute bottom-4 left-4 z-30 flex items-center gap-2 rounded-full border border-border/60 bg-background/95 py-1.5 pr-1.5 pl-4 text-sm shadow-lg backdrop-blur">
+  // the whole screen until connected, the one thing to do first; then it fades out over the 3D
+  const signIn = useSplashFade(!home.connected)
+  return (
+    <>
+      {signIn.mounted && <HomeSignIn leaving={signIn.leaving} />}
+      {home.connected && (
+      <div data-label-avoid className="pointer-events-auto absolute bottom-4 left-4 z-30 flex items-center gap-2 rounded-full border border-border/60 bg-background/95 py-1.5 pr-1.5 pl-4 text-sm shadow-lg backdrop-blur">
         <i className="size-2 rounded-full bg-[#3ddc97]" />
         <span className="text-muted-foreground">Home Assistant</span>
         <b className="font-medium">{linked} linked</b>
         <DisconnectButton onDisconnect={disconnect} />
       </div>
-    )
-  }
-  return (
-    // in the middle of the view until connected: the one thing to do first
-    <div className="pointer-events-auto absolute top-1/2 left-1/2 z-30 w-[min(20rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2">
-      <form
-          className="grid gap-3 rounded-2xl border border-border/60 bg-background/95 p-4 text-sm shadow-lg backdrop-blur"
-          onSubmit={(ev) => {
-            ev.preventDefault()
-            void signIn(address)
-          }}
-        >
-          <div className="grid gap-1">
-            <b className="font-medium">Connect Home Assistant</b>
-            <span className="text-muted-foreground text-xs">Your Home Assistant's address, as you open it in this browser. You sign in on its own page, in a window that opens.</span>
-          </div>
-          <input
-            aria-label="Home Assistant address"
-            className="h-9 rounded-full border border-border bg-background px-3.5 outline-none focus:border-foreground/40"
-            disabled={busy}
-            onChange={(ev) => setAddress(ev.target.value)}
-            placeholder="https://myhome.duckdns.org"
-            value={address}
-          />
-          <p aria-live="polite" className="min-h-4 text-[#ff4d4f] text-xs" role="alert">{error}</p>
-          <div className="flex justify-end gap-2">
-            <Button className="rounded-full" disabled={busy || !address.trim()} size="sm" type="submit">
-              {status === 'redirecting' ? 'Signing in…' : status === 'connecting' ? 'Connecting…' : 'Sign in'}
-            </Button>
-          </div>
-        </form>
-    </div>
+      )}
+    </>
   )
 }
 
@@ -411,7 +389,7 @@ function QuestionCard({ home }: { home: HomeLayer }) {
 
   if (q.kind === 'area') {
     return (
-      <div className={CARD}>
+      <div className={CARD} data-label-avoid>
         <div className="flex items-baseline justify-between gap-2">
           <b className="font-medium">Which room is "{q.area}"?</b>
           {counter}
@@ -438,7 +416,7 @@ function QuestionCard({ home }: { home: HomeLayer }) {
   const name = home.entities[link.entityId]?.attributes.friendly_name ?? link.entityId
   const canBlink = ['light', 'switch', 'fan', 'media_player'].includes(domainOf(link.entityId))
   return (
-    <div className={CARD}>
+    <div className={CARD} data-label-avoid>
       <div className="flex items-baseline justify-between gap-2">
         <b className="font-medium">Which one is {name}?</b>
         {counter}
@@ -501,7 +479,7 @@ function RoomCard({ home, roomId, onSelect }: { home: HomeLayer; roomId: string;
   const labelOf = (id: string) => things.get(id)?.label ?? nodes[id]?.name ?? nodes[id]?.asset?.name ?? 'an item'
 
   return (
-    <div className={CARD}>
+    <div className={CARD} data-label-avoid>
       <div className="grid min-w-0">
         <b className="truncate font-medium">{name}</b>
         <span className="text-muted-foreground text-xs">
@@ -603,7 +581,7 @@ function LinkCard({ home, itemId, onClose, roomId = null }: { home: HomeLayer; i
   const unlinkedInRoom = inRoom.filter(({ e }) => !linked.some((l) => l.entityId === e.entity_id))
 
   return (
-    <div className={CARD}>
+    <div className={CARD} data-label-avoid>
       <div className="flex items-start justify-between gap-2">
         <div className="grid min-w-0">
           <b className="truncate font-medium">{label}</b>

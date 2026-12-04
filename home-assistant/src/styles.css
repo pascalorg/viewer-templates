@@ -509,3 +509,28 @@ html.dark[data-ui-style="glass"] :is(.ui-glass, .tour-glass) {
   color: var(--foreground);
   text-shadow: 0 1px 2px rgb(0 0 0 / 0.45);
 }
+
+/* the loader and the sign-in (Splash.tsx) */
+@keyframes splash-bar { 0% { left: -33%; } 100% { left: 100%; } }
+@keyframes splash-dot { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+@keyframes splash-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+/* on its own layer from the start, so the fade needs no repaint when it begins */
+.splash-frame { will-change: opacity; }
+/* while a loading or sign-in screen is up, the plan's own controls (marked `data-label-avoid`) are
+   hidden: the sign-in lets the 3D show faintly through, and they would show with it (a second
+   light/dark switch behind the screen's own). They come back as the screen starts to fade. */
+html:has(.splash-frame:not(.splash-out)) [data-label-avoid] { visibility: hidden; }
+.splash { animation: splash-in 0.5s ease-out both; }
+/* connected: the sign-in fades away and its content lifts off, over the 3D (SIGN_IN_FADE_MS) */
+@keyframes splash-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes splash-out-content { from { opacity: 1; transform: none; filter: blur(0); } to { opacity: 0; transform: translateY(-10px) scale(0.98); filter: blur(4px); } }
+.splash-out { animation: splash-out 0.7s ease-in-out both; }
+.splash-out > :last-child { animation: splash-out-content 0.45s ease-in both; }
+.splash-bar { animation: splash-bar 1.3s cubic-bezier(0.6, 0, 0.4, 1) infinite; }
+.splash-dot { animation: splash-dot 1.6s ease-in-out infinite; }
+/* the grid fades out toward the edges */
+.splash-grid { mask-image: radial-gradient(ellipse 75% 70% at 50% 50%, #000 35%, transparent 100%); }
+@media (prefers-reduced-motion: reduce) {
+  .splash, .splash-bar, .splash-dot, .splash-out > :last-child { animation: none; }
+  .splash-out { animation-duration: 0.01s; }
+}
