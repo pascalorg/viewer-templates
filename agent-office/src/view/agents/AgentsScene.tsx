@@ -8,6 +8,7 @@ import type { Flash } from '../../agents/state'
 import type { Office, Spot } from '../../office/office'
 import type { ShapeBox } from '../../office/recipe'
 import { floorShown } from '../floors'
+import { fitBody, measureSeat, type SeatFit } from './seatFit'
 import { outfitOf, personOf, STATUS, vendorColor } from './look'
 import { isNight, logoOf, useView } from './ui'
 import type { World } from './world'
@@ -318,25 +319,27 @@ const HIP = 0.27
 const KNEE = 0.135
 /** A seat whose top could not be measured: Pascal's chairs and sofas are about this high. */
 const SEAT = 0.46
+/** The body's measures in its own units (scaled with the agent): the thighs' radius, the torso's
+    middle to its back, and the thighs' reach forward from the hip. */
+const THIGH_R = 0.06
+const BACK = 0.139
+const LAP = 0.135
+/** A backrest leaning back more than this (radians) is lain on: straight legs, the head raised. */
+const LOUNGE = 0.4
 
-/** The top of a seat under a spot, measured once from the seat's own model (a straight drop onto
-    it): office chairs are higher than sofas, armchairs lower still. */
-const seatTops = new Map<string, number>()
-const ray = new THREE.Raycaster()
-const DOWN = new THREE.Vector3(0, -1, 0)
-function seatTop(spot: Spot, world: World): number {
-  const known = seatTops.get(spot.id)
+/** Each seat as measured from its own model, once it has loaded (`seatFit.ts`). */
+const seatFits = new Map<string, SeatFit | null>()
+const seatTried = new Map<string, number>()
+function seatFitOf(spot: Spot, world: World, now: number): SeatFit | null {
+  const known = seatFits.get(spot.id)
   if (known !== undefined) return known
   const seat = spot.itemId ? sceneRegistry.nodes.get(spot.itemId) : undefined
-  if (!seat) return SEAT
-  const floor = world.point(spot.levelId, spot.position, 0)
-  seat.updateWorldMatrix(true, true)
-  ray.set(floor.clone().setY(floor.y + 1.4), DOWN)
-  const hit = ray.intersectObject(seat, true).find((h) => (h.object as THREE.Mesh).isMesh && h.point.y - floor.y < 0.75)
-  const top = hit ? THREE.MathUtils.clamp(hit.point.y - floor.y, 0.3, 0.7) : SEAT
-  // a model still loading has nothing to hit: try again later
-  if (hit) seatTops.set(spot.id, top)
-  return top
+  // a model still loading has nothing to hit: try again now and then
+  if (!seat || now - (seatTried.get(spot.id) ?? -1) < 0.5) return null
+  seatTried.set(spot.id, now)
+  const fit = measureSeat(seat, world.point(spot.levelId, spot.position, 0), world.yaw(spot.levelId, spot.yaw))
+  if (fit) seatFits.set(spot.id, fit)
+  return fit
 }
 
 function Avatar({ id, choreo, world }: { id: string; choreo: Choreographer; world: World }) {
@@ -390,26 +393,40 @@ function Avatar({ id, choreo, world }: { id: string; choreo: Choreographer; worl
     const stuck = status === 'blocked'
     const resting = sitting && status === 'idle'
 
+    // seated: on the cushion, the back against the backrest and leaning back with it (a lounger's)
+    const size = g.scale.x
+    const fit = sitting && w.spot ? seatFitOf(w.spot, world, t) : null
+    const seat = fit ? fitBody(fit, THIGH_R * size, BACK * size, LAP * size, SEAT) : sitting ? { along: 0, hip: SEAT + THIGH_R * size, tilt: 0 } : null
+    const recline = seat?.tilt ?? 0
+    const lounging = recline > LOUNGE
     if (body.current) {
-      // seated: the thighs rest on the seat's top (in the agent's own scale), hips toward the back
-      const seated = sitting && w.spot ? seatTop(w.spot, world) / scale + 0.06 - HIP : 0
-      body.current.position.y = sitting ? seated
-        : w.pose === 'walk' ? Math.abs(Math.sin(w.stride * 7.5)) * 0.03
-        : needs ? Math.abs(Math.sin(t * 3.5)) * 0.015
-        : Math.sin(t * 1.6 + phase) * 0.006
-      body.current.position.z = sitting ? -0.05 : 0
-      // leaning in to type, back when resting, slumped when stuck
-      const lean = typing ? 0.09 : resting ? -0.14 : stuck ? 0.12 : needs ? -0.04 : w.pose === 'walk' ? 0.06 : 0
-      body.current.rotation.x = damp(body.current.rotation.x, lean)
+      // leaning in to type, back when resting, slumped when stuck; never back through a backrest
+      let lean = typing ? 0.09 : resting ? -0.14 : stuck ? 0.12 : needs ? -0.04 : w.pose === 'walk' ? 0.06 : 0
+      if (fit?.back) lean = Math.max(lean, 0) - recline
+      const r = (body.current.rotation.x = damp(body.current.rotation.x, lean))
+      if (seat) {
+        // the body turns about its feet: placed so the hip joint stays where the seat wants it
+        body.current.position.y = seat.hip / size - HIP * Math.cos(r)
+        body.current.position.z = seat.along / size - HIP * Math.sin(r)
+      } else {
+        body.current.position.y = w.pose === 'walk' ? Math.abs(Math.sin(w.stride * 7.5)) * 0.03
+          : needs ? Math.abs(Math.sin(t * 3.5)) * 0.015
+          : Math.sin(t * 1.6 + phase) * 0.006
+        body.current.position.z = 0
+      }
     }
+    const tilt = body.current?.rotation.x ?? 0
     if (legL.current && legR.current && shinL.current && shinR.current) {
-      legL.current.rotation.x = sitting ? -1.5 : swing
-      legR.current.rotation.x = sitting ? -1.5 : -swing
+      // seated, the thighs lie along the cushion whatever the torso's lean
+      legL.current.rotation.x = sitting ? -1.5 - tilt : swing
+      legR.current.rotation.x = sitting ? -1.5 - tilt : -swing
       // seated, the legs stick out over the seat like a toy's (they are too short to reach its
-      // edge), feet bobbing a little when idle; walking, the trailing knee bends
-      const dangle = sitting && status !== 'working' ? Math.sin(t * 2.2 + phase) * 0.12 : 0
-      shinL.current.rotation.x = sitting ? 0.28 + dangle : Math.max(0, -swing) * 0.9
-      shinR.current.rotation.x = sitting ? 0.28 - dangle : Math.max(0, swing) * 0.9
+      // edge), feet bobbing a little when idle; lying on a lounger, stretched out along it;
+      // walking, the trailing knee bends
+      const dangle = sitting && !lounging && status !== 'working' ? Math.sin(t * 2.2 + phase) * 0.12 : 0
+      const knee = lounging ? 0.04 : 0.28
+      shinL.current.rotation.x = sitting ? knee + dangle : Math.max(0, -swing) * 0.9
+      shinR.current.rotation.x = sitting ? knee - dangle : Math.max(0, swing) * 0.9
     }
     if (armL.current && armR.current) {
       let lx = -swing * 0.8
@@ -447,7 +464,8 @@ function Avatar({ id, choreo, world }: { id: string; choreo: Choreographer; worl
     }
     if (head.current) {
       // reading the screens, looking around for you, shaking its head, idly looking about
-      const hx = typing ? 0.14 : stuck ? 0.26 : needs ? -0.1 : resting ? -0.04 : 0
+      // lying back, the head is raised to look ahead
+      const hx = (typing ? 0.14 : stuck ? 0.26 : needs ? -0.1 : resting ? -0.04 : 0) + recline * 0.55
       const hy = typing ? Math.sin(t * 0.9 + phase) * 0.22
         : needs ? Math.sin(t * 2.2) * 0.2
         : stuck ? Math.sin(t * 3.2) * 0.18
