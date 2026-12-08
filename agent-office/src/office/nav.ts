@@ -7,7 +7,13 @@ import { inside } from './graph.ts'
 
 export type Obstacle = { center: V2; half: V2; yaw: number }
 export type WallSpan = { start: V2; end: V2; thickness: number; openings: { at: number; width: number }[] }
-export type GridInput = { floors: V2[][]; holes?: V2[][]; walls: WallSpan[]; obstacles: Obstacle[] }
+/** A door's leaf where it stands open, from its hinge to its far edge. */
+export type Leaf = { hinge: V2; tip: V2 }
+export type GridInput = { floors: V2[][]; holes?: V2[][]; walls: WallSpan[]; obstacles: Obstacle[]; leaves?: Leaf[] }
+
+/** How near an open leaf's line an agent's middle may come (m): a body's half width, not the
+    walls' full padding, so a doorway beside a leaf stays wide enough to walk. */
+const LEAF_REACH = 0.17
 
 export const FREE = 0
 export const WALL = 1
@@ -68,6 +74,16 @@ export function buildGrid(input: GridInput, options: GridOptions = {}): Grid {
       if (d > reach) return
       const open = w.openings.some((o) => Math.abs(along - o.at) <= o.width / 2 - Math.min(0.15, o.width / 4))
       if (!open) cells[i] = WALL
+    })
+  }
+
+  // open door leaves, as thin as they are: agents keep to either side of one rather than walk
+  // through it, and still pass its doorway (the leaf stands at the jamb, off the doorway's middle)
+  for (const l of input.leaves ?? []) {
+    const reach = LEAF_REACH
+    forCellsNear(grid, [l.hinge, l.tip], reach, (i, p) => {
+      if (cells[i] !== FREE) return
+      if (segmentDistance(p, l.hinge, l.tip).d <= reach) cells[i] = ITEM
     })
   }
 

@@ -146,6 +146,8 @@ places at the coffee machine, server racks and gym equipment, and the front door
 walk grid per level from the floor, walls (open at doors) and furniture footprints, and lists the
 doors. Doors swing open as agents come to them and shut behind them; one stays open while anyone
 is about to pass or has just passed, so several agents close together go through it in one opening.
+Walks keep clear of where each door's leaf stands open, even while it is shut, so a door opening
+for someone never swings into an agent walking along its wall (nor into the one going through).
 Stairs (`src/office/stairs.ts`) join the floors: agents climb Pascal's own walking line of each
 stair, and a walk to another floor goes by the fewest stairs. A stair that starts outdoors (up to
 a roof terrace) makes the ground round the building walkable, so agents leave by a door to reach it. Agents keep out of each other's way:

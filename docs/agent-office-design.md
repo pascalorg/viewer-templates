@@ -180,6 +180,13 @@ settings.
   line or meeting from both sides never have it shut on them. The choreography only says which
   doors are open (`openDoors`); the viewer swings them with Pascal's own door animation, not saved,
   leaves alone a door the project already has open, and shuts what it opened when it goes.
+  Each swinging door's leaves where they stand open (`leavesOf` in `office/office.ts`: a hinged
+  door's one leaf, a double or French door's two half leaves, at 90°, on the side it swings to,
+  as Pascal's `door-system` builds them; checked against the viewer's own open leaves to within
+  3 cm on every AI Agent HQ door) are in the walk grid, as thin as they are (0.17 m to an agent's
+  middle, not a wall's padding), whether the door is open or shut. A walk along a wall goes round
+  where the leaf will be, and one through the door from its hinge side comes in square, so the
+  door never swings into anyone. Sliding, pocket, folding, barn and garage doors have no leaf.
 
 **Settings** (`v: 1`, saved per project and viewer, public, at most 256 KB; ids that no longer
 exist are dropped on read): opening camera and look, `zones: {id: {role, label, rule}}`,

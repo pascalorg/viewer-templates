@@ -31,6 +31,10 @@ export type GraphNode = {
   doorType?: string
   /** Doors: 'opening' for a doorway with no leaf. */
   openingKind?: string
+  /** Swinging doors: the hinges' side and the way the leaf swings (Pascal's door), and the frame. */
+  hingesSide?: string
+  swingDirection?: string
+  frameThickness?: number
   /** Levels. */
   level?: number
   /** Catalog items. */

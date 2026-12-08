@@ -158,6 +158,98 @@ describe('a small office of catalog items', () => {
 })
 
 /** Where segment a–b crosses a wall's line, as a distance along the wall from its start; null if it doesn't. */
+describe('door leaves', () => {
+  /* AI Agent HQ's doors open as Pascal opens them (checked against the viewer's own open leaves:
+     within 3 cm, half a leaf's thickness): single and double, on either side of their wall,
+     swinging in and out. */
+  const terrace: GraphNodes = JSON.parse(readFileSync(new URL('../fixtures/agent-hq-terrace.json', import.meta.url), 'utf8')).graph.nodes
+  const both = [['revision 1', hq, office], ['revision 4', terrace, readOffice(terrace)]] as const
+
+  test('a single door has one leaf as long as its opening, a double door two half leaves, at the jambs', () => {
+    for (const [, nodes, o] of both) {
+      for (const d of o.doors) {
+        const node = nodes[d.id]!
+        const inner = node.width! - 2 * (node.frameThickness ?? 0.05)
+        const two = node.doorType === 'double' || node.doorType === 'french'
+        assert.equal(d.leaves.length, two ? 2 : 1, d.id)
+        for (const l of d.leaves) {
+          // the hinge on the wall at a jamb, the leaf square to the wall
+          const off: V2 = [l.hinge[0] - d.center[0], l.hinge[1] - d.center[1]]
+          assert.ok(Math.abs(Math.abs(off[0] * d.along[0] + off[1] * d.along[1]) - inner / 2) < 1e-6)
+          const leaf: V2 = [l.tip[0] - l.hinge[0], l.tip[1] - l.hinge[1]]
+          assert.ok(Math.abs(leaf[0] * d.along[0] + leaf[1] * d.along[1]) < 1e-6)
+          assert.ok(Math.abs(Math.hypot(...leaf) - (two ? inner / 2 : inner)) < 1e-6)
+        }
+      }
+    }
+  })
+
+  test('the inward and outward doors of the terrace swing to opposite sides of the facade', () => {
+    const o = readOffice(terrace)
+    const side = (id: string) => {
+      const d = o.doors.find((x) => x.id === id)!
+      const l = d.leaves[0]!
+      // the leaf's side of the wall: + to the wall's left
+      return Math.sign(d.along[0] * (l.tip[1] - l.hinge[1]) - d.along[1] * (l.tip[0] - l.hinge[0]))
+    }
+    // the stair door opens outward and sits on its wall's back side, so it turns twice; the front
+    // door, double, on its wall's back side too, opens inward
+    assert.equal(terrace['door_bx35t23l83x1jtrj']!.swingDirection, 'outward')
+    assert.equal(side('door_bx35t23l83x1jtrj'), 1)
+    assert.equal(side('door_k5mch8l5p4rb8mlt'), -1)
+  })
+
+  test('no walk to any spot goes through an open leaf, and every doorway is still walked through', () => {
+    for (const [name, , o] of both) {
+      for (const level of o.levels.filter((l) => l.grid)) {
+        const leaves = o.doors.filter((d) => d.levelId === level.id).flatMap((d) => d.leaves)
+        const spots = o.spots.filter((s) => s.levelId === level.id)
+        const from = spots.find((s) => s.kind === 'entrance') ?? spots[0]!
+        for (const s of spots) {
+          const path = findPath(level.grid!, from.position, s.position)
+          assert.ok(path, `${name}: no walk to ${s.id}`)
+          for (let k = 1; k < path.points.length; k++) {
+            for (const l of leaves) assert.equal(crossing(path.points[k - 1]!, path.points[k]!, l.hinge, l.tip), null, `${name}: the walk to ${s.id} goes through a leaf`)
+          }
+        }
+        // through each door, square across it, a metre either side
+        for (const d of o.doors.filter((x) => x.levelId === level.id)) {
+          const n: V2 = [-d.along[1], d.along[0]]
+          const a: V2 = [d.center[0] + n[0], d.center[1] + n[1]]
+          const b: V2 = [d.center[0] - n[0], d.center[1] - n[1]]
+          if (![a, b].every((p) => level.grid!.cells[cellIndex(level.grid!, p)] !== 3)) continue
+          assert.ok(findPath(level.grid!, a, b), `${name}: no way through ${d.id}`)
+        }
+      }
+    }
+  })
+
+  test('a walk along a wall past a door goes round where its leaf stands open', () => {
+    // along the wall on the side the leaf opens to, from behind its hinge to past its far jamb
+    let checked = 0
+    for (const d of office.doors) {
+      const grid = office.levels.find((l) => l.id === d.levelId)!.grid!
+      for (const l of d.leaves) {
+        const out: V2 = [(l.tip[0] - l.hinge[0]) / Math.hypot(l.tip[0] - l.hinge[0], l.tip[1] - l.hinge[1]), (l.tip[1] - l.hinge[1]) / Math.hypot(l.tip[0] - l.hinge[0], l.tip[1] - l.hinge[1])]
+        const toLatch: V2 = [d.center[0] - l.hinge[0], d.center[1] - l.hinge[1]]
+        const k = Math.hypot(...toLatch)
+        const u: V2 = [toLatch[0] / k, toLatch[1] / k]
+        const a: V2 = [l.hinge[0] - u[0] * 1.2 + out[0] * 0.45, l.hinge[1] - u[1] * 1.2 + out[1] * 0.45]
+        const b: V2 = [l.hinge[0] + u[0] * (2 * k + 1.2) + out[0] * 0.45, l.hinge[1] + u[1] * (2 * k + 1.2) + out[1] * 0.45]
+        const path = findPath(grid, a, b)
+        if (!path) continue
+        checked++
+        for (let i = 1; i < path.points.length; i++) assert.equal(crossing(path.points[i - 1]!, path.points[i]!, l.hinge, l.tip), null, `the walk past ${d.id} goes through its leaf`)
+      }
+    }
+    assert.ok(checked >= 4, `${checked} walks checked`)
+  })
+})
+
+function cellIndex(g: { origin: V2; cell: number; cols: number }, [x, z]: V2) {
+  return Math.floor((z - g.origin[1]) / g.cell) * g.cols + Math.floor((x - g.origin[0]) / g.cell)
+}
+
 function crossing(a: V2, b: V2, s: V2, e: V2): number | null {
   const r: V2 = [b[0] - a[0], b[1] - a[1]]
   const q: V2 = [e[0] - s[0], e[1] - s[1]]

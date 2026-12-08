@@ -2,7 +2,7 @@ import { classifyItem, type FurnitureKind, normalize, WALK_OVER } from './classi
 import {
   type GraphNode, type GraphNodes, inside, levelOf, type Placement, placementOf, polygonOf, toLocal, toPlan, type V2, wallLine, yawFacing,
 } from './graph.ts'
-import { buildGrid, findPath, type Grid, type Obstacle, type WallSpan } from './nav.ts'
+import { buildGrid, findPath, type Grid, type Leaf, type Obstacle, type WallSpan } from './nav.ts'
 import { boxOf, type Box, type Recipe, recipeShapes, type ShapeBox, shapesNamed } from './recipe.ts'
 import { readStairs, type Stair, stairObstacles } from './stairs.ts'
 
@@ -83,8 +83,9 @@ export type Issue =
 export type Level = { id: string; name: string; index: number; grid: Grid | null }
 
 /** A door agents walk through (not a bare opening, which has no leaf): its middle on the plan,
-    its wall's direction there (a unit vector) and its width. */
-export type Door = { id: string; levelId: string; center: V2; along: V2; width: number }
+    its wall's direction there (a unit vector), its width, and its leaves where they stand open
+    (none for a sliding or a folding door). */
+export type Door = { id: string; levelId: string; center: V2; along: V2; width: number; leaves: Leaf[] }
 
 export type Office = { levels: Level[]; rooms: Room[]; furniture: Furnishing[]; spots: Spot[]; doors: Door[]; stairs: Stair[]; issues: Issue[] }
 
@@ -348,15 +349,21 @@ export function readOffice(nodes: GraphNodes, overrides: OfficeOverrides = {}): 
         }))
       })
     for (const st of stairs) if (st.from === level.id || st.to === level.id) obstacles.push(...stairObstacles(st))
-    level.grid = buildGrid({ floors, holes: slabs.flatMap((s) => s.holes ?? []), walls: spans, obstacles })
 
+    const here: Door[] = []
     for (const w of lvlWalls) {
       const l = wallLine(w)
       for (const d of doors.filter((d) => (d.wallId ?? d.parentId) === w.id && d.openingKind !== 'opening')) {
         const at = d.position?.[0] ?? 0
-        doorways.push({ id: d.id, levelId: level.id, center: [l.sx + l.dx * at, l.sz + l.dz * at], along: [l.dx, l.dz], width: d.width ?? 0.9 })
+        const center: V2 = [l.sx + l.dx * at, l.sz + l.dz * at]
+        here.push({ id: d.id, levelId: level.id, center, along: [l.dx, l.dz], width: d.width ?? 0.9, leaves: leavesOf(d, center, [l.dx, l.dz]) })
       }
     }
+    doorways.push(...here)
+    // a door's leaf where it stands open is in the way even while it is shut: a walk planned past a
+    // shut door goes round where its leaf will be, so the door opening for someone never swings
+    // into anyone (nor into the one going through, coming along the wall from its hinge side)
+    level.grid = buildGrid({ floors, holes: slabs.flatMap((s) => s.holes ?? []), walls: spans, obstacles, leaves: here.flatMap((d) => d.leaves) })
 
     // entrances: doors in a wall with an exterior side, a step inside
     let entrances = 0
@@ -393,6 +400,34 @@ export function readOffice(nodes: GraphNodes, overrides: OfficeOverrides = {}): 
   }
 
   return { levels, rooms, furniture, spots, doors: doorways, stairs, issues }
+}
+
+/** Doors that swing: one leaf, or two half leaves (Pascal's `door-system`). */
+const ONE_LEAF = new Set(['hinged'])
+const TWO_LEAVES = new Set(['double', 'french'])
+
+/**
+ * A swinging door's leaves where they stand open (Pascal opens a door to 90°), on the plan. As
+ * Pascal builds a door: in the door's own frame the hinges are at the jambs (the left one at −x),
+ * and an inward door opens toward its +z, an outward one toward −z. The door's frame is its wall's
+ * (x along the wall from its start, +z to the wall's left, (−dz, dx) on the plan), turned half
+ * round for a door on the wall's back side.
+ */
+export function leavesOf(door: GraphNode, center: V2, along: V2): Leaf[] {
+  const type = door.doorType ?? 'hinged'
+  const two = TWO_LEAVES.has(type)
+  if (!two && !ONE_LEAF.has(type)) return []
+  const flip = Math.cos(door.rotation?.[1] ?? 0) < 0 ? -1 : 1
+  const inner = Math.max(0.1, (door.width ?? 0.9) - 2 * (door.frameThickness ?? 0.05))
+  const swing = (door.swingDirection === 'outward' ? -1 : 1) * flip
+  const normal: V2 = [-along[1] * swing, along[0] * swing]
+  const hinges = two ? [-1, 1] : [door.hingesSide === 'right' ? 1 : -1]
+  const length = two ? inner / 2 : inner
+  return hinges.map((side) => {
+    const x = (side * flip * inner) / 2
+    const hinge: V2 = [center[0] + along[0] * x, center[1] + along[1] * x]
+    return { hinge, tip: [hinge[0] + normal[0] * length, hinge[1] + normal[1] * length] }
+  })
 }
 
 const nameOf = (furniture: Furnishing[], id: string | null) => furniture.find((f) => f.id === id)?.name ?? id ?? 'a spot'
