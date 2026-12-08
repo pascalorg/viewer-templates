@@ -43,7 +43,10 @@ npm run dev
   to type and look over their screens, sit back with hands on the lap when idle, wave when they
   need you, slump when stuck, and blink. A vendor's agents dress alike: Claude's in a cream knit
   collar and cuffs, OpenAI's in headphones, Gemini's in light sleeves with four coloured dots at
-  the collar. Agents sit on each seat's measured height; desk monitors light up on their real,
+  the collar. Each seat is measured from its own model (`src/view/agents/seatFit.ts`): rays
+  dropped along the way the agent faces find the cushion, and rays thrown back from in front find
+  the backrest and its slope. Agents sit on the cushion with their back against the backrest, and
+  lie back on a lounger with their legs stretched out. Desk monitors light up on their real,
   toed-in faces.
 - **Show rooms** names every room on every floor; click a name to fly there.
 
