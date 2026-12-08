@@ -396,9 +396,10 @@ function Avatar({ id, choreo, world }: { id: string; choreo: Choreographer; worl
     // seated: on the cushion, the back against the backrest and leaning back with it (a lounger's)
     const size = g.scale.x
     const fit = sitting && w.spot ? seatFitOf(w.spot, world, t) : null
-    const seat = fit ? fitBody(fit, THIGH_R * size, BACK * size, LAP * size, SEAT) : sitting ? { along: 0, hip: SEAT + THIGH_R * size, tilt: 0 } : null
+    const seat = fit ? fitBody(fit, THIGH_R * size, BACK * size, LAP * size, SEAT) : sitting ? { along: 0, hip: SEAT + THIGH_R * size, tilt: 0, legsOn: false } : null
     const recline = seat?.tilt ?? 0
-    const lounging = recline > LOUNGE
+    // lying back on a lounger, or on a cushion deep enough for the feet: legs out along it
+    const lounging = recline > LOUNGE || !!seat?.legsOn
     if (body.current) {
       // leaning in to type, back when resting, slumped when stuck; never back through a backrest
       let lean = typing ? 0.09 : resting ? -0.14 : stuck ? 0.12 : needs ? -0.04 : w.pose === 'walk' ? 0.06 : 0
@@ -421,8 +422,8 @@ function Avatar({ id, choreo, world }: { id: string; choreo: Choreographer; worl
       legL.current.rotation.x = sitting ? -1.5 - tilt : swing
       legR.current.rotation.x = sitting ? -1.5 - tilt : -swing
       // seated, the legs stick out over the seat like a toy's (they are too short to reach its
-      // edge), feet bobbing a little when idle; lying on a lounger, stretched out along it;
-      // walking, the trailing knee bends
+      // edge), feet bobbing a little when idle; on a lounger or a deep cushion, stretched out along
+      // it; walking, the trailing knee bends
       const dangle = sitting && !lounging && status !== 'working' ? Math.sin(t * 2.2 + phase) * 0.12 : 0
       const knee = lounging ? 0.04 : 0.28
       shinL.current.rotation.x = sitting ? knee + dangle : Math.max(0, -swing) * 0.9

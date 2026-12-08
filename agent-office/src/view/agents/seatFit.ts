@@ -16,8 +16,9 @@ export type SeatFit = {
   back: { along: number; height: number; tilt: number } | null
 }
 
-/** The span measured, either side of the spot, and the step (m). */
-const REACH = 0.8
+/** The span measured, either side of the spot, and the step (m): a sectional's seat can be 0.9 m in
+    front of its backrest. */
+const REACH = 1.2
 const STEP = 0.04
 const SAMPLES = Math.round((2 * REACH) / STEP) + 1
 /** Rays start this high over the floor, and a hit higher than `CUSHION_MAX` is not a cushion. */
@@ -78,8 +79,8 @@ export function measureSeat(seat: THREE.Object3D, floor: THREE.Vector3, yaw: num
   }
   if (!hits) return null
 
-  // the cushion under the spot (the highest point near it under a cushion's height)
-  const top = cushionNear(profile, 0, 0.2)
+  // the cushion at the spot, or nearest it (a spot can stand just past the cushion's front edge)
+  const top = cushionClosest(profile, 0)
   if (!Number.isFinite(top)) return { profile, back: null }
 
   // the backrest: thrown back from in front of the seat, at heights over the cushion
@@ -115,9 +116,30 @@ export function cushionNear(profile: Float32Array, a: number, b: number): number
   return best
 }
 
+/** The cushion's height nearest `along` (NaN if none). */
+function cushionClosest(profile: Float32Array, along: number): number {
+  let best = Number.NaN
+  let gap = Number.POSITIVE_INFINITY
+  for (let i = 0; i < profile.length; i++) {
+    const y = profile[i]!
+    const d = Math.abs(alongAt(i) - along)
+    if (y <= CUSHION_MAX && d < gap - 1e-6) {
+      best = y
+      gap = d
+    }
+  }
+  return best
+}
+
+/** A cushion running this far in front of the hip (m) is a sofa's or a chaise's (0.4 m and more):
+    the legs (a toy's, short) lie along it. An office chair's or an armchair's ends about 0.3 m in
+    front, and the legs bend over its edge. */
+const DEEP = 0.38
+
 /** Where an agent sits on a measured seat: its hip joint, in metres along from the spot and over
-    the floor, and how far its torso leans back. */
-export type Sitting = { along: number; hip: number; tilt: number }
+    the floor, how far its torso leans back, and whether the cushion goes on under its feet (a
+    deep sofa, a chaise), where the legs lie along it rather than bend over its edge. */
+export type Sitting = { along: number; hip: number; tilt: number; legsOn: boolean }
 
 /**
  * Fits a body to a seat. `thigh` is the thighs' radius (the hip joint stands that high over the
@@ -131,7 +153,8 @@ export function fitBody(fit: SeatFit, thigh: number, back: number, lap: number, 
     const y = cushionNear(fit.profile, along, along + lap)
     return Number.isFinite(y) ? y : fallback
   }
-  if (!fit.back) return { along: 0, hip: cushion(-0.05) + thigh, tilt: 0 }
+  const feet = (along: number) => Number.isFinite(cushionNear(fit.profile, along + DEEP, along + DEEP + 0.03))
+  if (!fit.back) return { along: 0, hip: cushion(-0.05) + thigh, tilt: 0, legsOn: feet(0) }
   const { tilt } = fit.back
   const slope = Math.tan(tilt)
   // the backrest's face at a height (a straight line through the measured one)
@@ -143,5 +166,5 @@ export function fitBody(fit: SeatFit, thigh: number, back: number, lap: number, 
     along = faceAt(hip) + back / Math.cos(tilt)
     hip = cushion(along) + thigh
   }
-  return { along, hip, tilt }
+  return { along, hip, tilt, legsOn: feet(along) }
 }
