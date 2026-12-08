@@ -157,7 +157,10 @@ settings.
   model (`view/agents/seatFit.ts`, on every layer Pascal draws on): the cushion's height front to
   back, and the backrest's face and lean. The hip goes where the torso's back meets the backrest,
   on the cushion there (the two settle in a few rounds), and the torso leans back with it; past
-  0.4 rad the agent lies back, legs straight, head raised. No backrest: on the cushion at the spot. A spot inside its item whose nearest free cell
+  0.4 rad the agent lies back, legs straight, head raised. The probe reaches 1.2 m either side of the
+  spot: an L sectional's seats stand at its cushion's front edge, its backrest 0.8 m behind. A
+  cushion running 0.38 m or more in front of the hip (a sofa, a chaise) takes the legs along it;
+  a chair's (about 0.3 m) has them bend over its edge. No backrest: on the cushion at the spot. A spot inside its item whose nearest free cell
   is closed in (a row of loungers) is walked to from the nearest free cell that can be reached.
   Tested on AI Agent HQ with a copy of its floor upstairs and a straight flight between, and on
   the project's revision 4 with the terrace (`tests/office/moves.test.ts`), and in the browser.

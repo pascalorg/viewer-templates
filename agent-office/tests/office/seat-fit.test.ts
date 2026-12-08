@@ -10,7 +10,7 @@ const body = [0.06, 0.14, 0.14, 0.46] as const
 
 /** A cushion `top` high from `from` to `to` metres along, and `rise` above it behind `from`. */
 function profile(top: number, from: number, to: number, rise?: (along: number) => number) {
-  const p = new Float32Array(41).fill(Number.NaN)
+  const p = new Float32Array(61).fill(Number.NaN)
   for (let i = 0; i < p.length; i++) {
     const a = alongAt(i)
     if (a >= from - 1e-6 && a <= to + 1e-6) p[i] = top
@@ -25,6 +25,17 @@ test('an office chair: on its cushion, the back just meeting the backrest', () =
   assert.ok(Math.abs(s.along - (-0.17 + 0.14)) < 1e-6)
   assert.ok(Math.abs(s.hip - 0.56) < 1e-6)
   assert.equal(s.tilt, 0)
+  // the legs bend over the cushion's edge
+  assert.equal(s.legsOn, false)
+})
+
+test("a sectional's deep seat: back from the front edge to the backrest, legs out along the cushion", () => {
+  // AI Agent HQ's outdoor sectional: its seats at the cushion's front edge, the backrest 0.78 m behind
+  const fit: SeatFit = { profile: profile(0.62, -0.76, 0, () => 0.86), back: { along: -0.78, height: 0.98, tilt: 0 } }
+  const s = fitBody(fit, ...body)
+  assert.ok(Math.abs(s.along - (-0.78 + 0.14)) < 1e-6)
+  assert.ok(Math.abs(s.hip - 0.68) < 1e-6)
+  assert.equal(s.legsOn, true)
 })
 
 test('a deep sofa: slid back from the spot to its backrest', () => {
