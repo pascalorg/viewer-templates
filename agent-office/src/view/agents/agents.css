@@ -1,0 +1,196 @@
+/* The agents' interface: the team panel, the labels over the agents, the inspector. Tokens and
+   shapes from the design draft (docs/agent-office-design.md, "Interface"); the labels' level of
+   detail is a data attribute the frame loop sets (pin, pill, card). */
+
+:root {
+  --ao-ink: #14171c;
+  --ao-ink-2: #434a57;
+  --ao-ink-3: #626a78;
+  --ao-line: #d9dde3;
+  --ao-line-2: #e8ebef;
+  --ao-surface: #ffffff;
+  --ao-surface-2: #f5f6f8;
+  --ao-focus: #1d4fc4;
+  --ao-shadow-1: 0 1px 2px rgb(20 23 28 / 0.08), 0 2px 8px rgb(20 23 28 / 0.08);
+  --ao-shadow-2: 0 2px 4px rgb(20 23 28 / 0.08), 0 12px 32px rgb(20 23 28 / 0.16);
+  --ao-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.dark {
+  --ao-ink: #eef0f3;
+  --ao-ink-2: #c2c8d1;
+  --ao-ink-3: #9aa2ae;
+  --ao-line: #343a44;
+  --ao-line-2: #2a2f37;
+  --ao-surface: #1b1f25;
+  --ao-surface-2: #242932;
+  --ao-focus: #8fb0ff;
+  --ao-shadow-1: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 8px rgb(0 0 0 / 0.3);
+  --ao-shadow-2: 0 2px 4px rgb(0 0 0 / 0.3), 0 12px 32px rgb(0 0 0 / 0.5);
+}
+
+/* a group's colours on any element: solid, ink, tint */
+[data-group="needs"] { --sc: #f0a015; --si: #854000; --st: #fff3d4; }
+[data-group="working"] { --sc: #2563eb; --si: #1d4fc4; --st: #e7effe; }
+[data-group="idle"] { --sc: #7b8494; --si: #434a57; --st: #eef0f3; }
+[data-group="stuck"] { --sc: #c62f26; --si: #a8261e; --st: #fde8e6; }
+.dark [data-group="needs"] { --si: #ffc65c; --st: #3a2c10; }
+.dark [data-group="working"] { --si: #8fb0ff; --st: #18233d; }
+.dark [data-group="idle"] { --si: #c2c8d1; --st: #262b33; }
+.dark [data-group="stuck"] { --si: #ff9c94; --st: #3a1b19; }
+
+.ao-panel {
+  background: var(--ao-surface);
+  color: var(--ao-ink);
+  border: 1px solid var(--ao-line);
+  box-shadow: var(--ao-shadow-2);
+}
+.ao-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 30px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--ao-line); background: var(--ao-surface); color: var(--ao-ink);
+  font-size: 12.5px; font-weight: 500; white-space: nowrap;
+  transition: background 160ms, border-color 160ms;
+}
+.ao-btn:hover { background: var(--ao-surface-2); }
+.ao-btn-primary { background: var(--ao-ink); border-color: var(--ao-ink); color: var(--ao-surface); }
+.ao-btn-primary:hover { background: var(--ao-ink-2); }
+.ao-btn:focus-visible, .ao-chip:focus-visible, .ao-row:focus-visible, .ao-main:focus-visible { outline: 2px solid var(--ao-focus); outline-offset: 2px; }
+
+/* the Customize tab and panel keep clear of the docked details panel */
+@media (min-width: 1024px) {
+  [data-inspector] { --pascal-settings-right: 372px; }
+}
+
+/* ---------------- team panel ---------------- */
+
+.ao-chip {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 10px;
+  border-radius: 999px; border: 1px solid var(--ao-line); background: var(--ao-surface);
+  font-size: 12.5px; font-weight: 500; white-space: nowrap; transition: background 160ms, border-color 160ms;
+}
+.ao-chip svg { color: var(--si, var(--ao-ink-3)); }
+.ao-chip .ao-count { font-family: "Geist Mono Variable", ui-monospace, Menlo, monospace; font-size: 11px; color: var(--ao-ink-2); }
+.ao-chip:hover { background: var(--ao-surface-2); }
+.ao-chip[aria-pressed="true"] { background: var(--ao-ink); border-color: var(--ao-ink); color: var(--ao-surface); }
+.ao-chip[aria-pressed="true"] svg, .ao-chip[aria-pressed="true"] .ao-count { color: var(--ao-surface); }
+/* the replay speeds: one segmented control, so the play bar fits the panel with Connect and Replay */
+.ao-seg {
+  display: inline-flex; align-items: center; gap: 1px; padding: 2px; border-radius: 999px;
+  border: 1px solid var(--ao-line); background: var(--ao-surface);
+}
+.ao-seg > button {
+  min-height: 24px; min-width: 32px; padding: 0 6px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--ao-ink-2);
+  transition: background 160ms, color 160ms;
+}
+.ao-seg > button:hover { color: var(--ao-ink); background: var(--ao-surface-2); }
+.ao-seg > button[aria-checked="true"] { background: var(--ao-ink); color: var(--ao-surface); }
+.ao-seg > button:focus-visible { outline: 2px solid var(--ao-focus); outline-offset: 1px; }
+/* someone is waiting: the chip says so before it is picked */
+.ao-chip[data-group="needs"][data-has="true"]:not([aria-pressed="true"]) { background: var(--st); border-color: var(--sc); color: var(--si); }
+.ao-chip[data-group="needs"][data-has="true"]:not([aria-pressed="true"]) .ao-count { color: var(--si); }
+
+.ao-group-head {
+  display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 4px;
+  font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--si);
+}
+.ao-group-head .ao-count { font-family: "Geist Mono Variable", ui-monospace, Menlo, monospace; color: var(--ao-ink-3); }
+.ao-row {
+  display: flex; align-items: flex-start; gap: 12px; width: 100%; text-align: left;
+  padding: 10px 8px; border-radius: 12px; transition: background 160ms;
+}
+.ao-row:hover, .ao-row[data-hover] { background: var(--ao-surface-2); }
+.ao-row[aria-pressed="true"] { background: var(--ao-surface-2); box-shadow: inset 0 0 0 1.5px var(--ao-ink); }
+.ao-row-title { font-size: 14px; font-weight: 600; line-height: 1.3; color: var(--ao-ink); }
+.ao-row-meta { font-size: 11.5px; color: var(--ao-ink-3); }
+.ao-row-note { font-size: 12.5px; color: var(--ao-ink-2); line-height: 1.4; margin-top: 2px; }
+.ao-row[data-group="needs"] .ao-row-note { color: var(--si); font-weight: 500; }
+.ao-clamp-2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+/* a room, as a landmark the panel and the office share */
+.ao-room {
+  display: inline-block; padding: 0 5px; border-radius: 4px; line-height: 1.45;
+  background: var(--ao-surface-2); border: 1px solid var(--ao-line-2); color: var(--ao-ink-2);
+}
+
+/* ---------------- labels over the agents ---------------- */
+
+.ao-layer[data-hovering] .ao-label:not([data-hover]):not([data-sel]) { opacity: 0.45; }
+.ao-label { position: absolute; left: 0; top: 0; --stem: 14px; transition: opacity 160ms; will-change: transform; }
+.ao-label[data-dim] { opacity: 0.35; }
+.ao-stem { position: absolute; left: -1px; bottom: 0; width: 2px; height: var(--stem); background: var(--sc); border-radius: 1px; }
+.ao-dot { position: absolute; left: -3px; bottom: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--sc); box-shadow: 0 0 0 1.5px var(--ao-surface); }
+.ao-box {
+  position: absolute; left: 0; bottom: var(--stem); transform: translateX(-50%); pointer-events: auto;
+  background: var(--ao-surface); color: var(--ao-ink);
+  border: 1px solid var(--ao-line); border-bottom-width: 2px; border-radius: 12px;
+  box-shadow: 0 2px 0 rgb(20 23 28 / 0.06), var(--ao-shadow-1);
+  width: max-content; max-width: 264px;
+  animation: ao-pop 160ms var(--ao-ease);
+}
+@keyframes ao-pop { from { opacity: 0; translate: 0 4px; } }
+.ao-main { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 6px 12px 6px 6px; border-radius: inherit; }
+.ao-body { display: grid; min-width: 0; }
+.ao-title { font-size: 13.5px; font-weight: 600; line-height: 1.3; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ao-status { display: flex; align-items: center; gap: 6px; font-size: 11.5px; line-height: 1.4; color: var(--ao-ink-2); white-space: nowrap; }
+.ao-status b { display: inline-flex; align-items: center; gap: 3px; color: var(--si); font-weight: 600; }
+.ao-model { display: none; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ao-ink-2); }
+.ao-logo { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--ao-surface); border: 1px solid var(--ao-line); }
+.ao-extra { display: none; gap: 10px; padding: 0 12px 12px; }
+.ao-note { font-size: 12.5px; line-height: 1.45; color: var(--ao-ink-2); }
+.ao-kicker { display: block; font-size: 11px; font-weight: 600; color: var(--si); }
+/* what a working agent's desk monitor shows, as a quiet readout */
+.ao-monitor {
+  display: grid; gap: 1px; font-family: "Geist Mono Variable", ui-monospace, Menlo, monospace; font-size: 11px; line-height: 1.45; color: var(--ao-ink-3);
+  background: var(--ao-surface-2); border-left: 2px solid var(--sc); border-radius: 0 8px 8px 0; padding: 6px 8px;
+}
+.ao-monitor li { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ao-monitor li:last-child { color: var(--ao-ink); }
+.ao-monitor li:last-child::before { content: "› "; color: var(--si); font-weight: 600; }
+
+/* someone who needs you talks: a speech tail under its label */
+.ao-label[data-group="needs"] > .ao-box { background: var(--st); border: 1.5px solid var(--sc); border-bottom-width: 2.5px; }
+.ao-label[data-group="needs"] > .ao-box::after {
+  content: ""; position: absolute; left: 50%; bottom: -6px; width: 10px; height: 10px;
+  background: var(--st); border-right: 1.5px solid var(--sc); border-bottom: 1.5px solid var(--sc);
+  transform: translateX(-50%) rotate(45deg); pointer-events: none;
+}
+.ao-label[data-group="needs"] > .ao-stem, .ao-label[data-group="needs"] > .ao-dot { display: none; }
+/* resting agents are quieter, until pointed at or picked */
+.ao-label[data-group="idle"]:not([data-sel]):not([data-hover]) > .ao-box { background: var(--ao-surface-2); box-shadow: none; }
+.ao-label[data-group="idle"]:not([data-sel]):not([data-hover]):not([data-dim]) { opacity: 0.88; }
+.ao-label[data-group="idle"] > .ao-stem { background: none; width: 0; border-left: 1.5px dashed var(--sc); }
+.ao-label[data-sel] > .ao-box { border-color: var(--ao-ink); box-shadow: 0 0 0 1px var(--ao-ink), var(--ao-shadow-2); }
+.ao-label[data-hover] > .ao-box, .ao-label > .ao-box:hover { box-shadow: var(--ao-shadow-2); }
+
+/* level of detail */
+.ao-label[data-lod="pin"] > .ao-box { border-radius: 999px; }
+.ao-label[data-lod="pin"] .ao-main { padding: 3px; gap: 0; }
+.ao-label[data-lod="pin"] .ao-body, .ao-label[data-lod="pin"] .ao-logo, .ao-label[data-lod="card"] .ao-logo { display: none; }
+.ao-label[data-lod="pin"]:hover, .ao-label[data-lod="pin"][data-hover] { z-index: 900 !important; }
+.ao-label[data-lod="pin"]:hover .ao-body, .ao-label[data-lod="pin"][data-hover] .ao-body, .ao-label[data-lod="pin"] .ao-box:focus-within .ao-body { display: grid; margin: 0 10px 0 8px; }
+.ao-label[data-lod="card"] > .ao-box { width: 284px; max-width: 284px; }
+.ao-label[data-lod="card"] .ao-main { align-items: flex-start; padding: 8px 12px 8px 8px; }
+.ao-label[data-lod="card"] .ao-title { white-space: normal; }
+.ao-label[data-lod="card"] .ao-model { display: flex; }
+.ao-label[data-lod="card"] .ao-extra { display: grid; }
+
+/* a room's agents, folded into one chip from afar */
+.ao-cluster > .ao-box { border-radius: 999px; }
+.ao-cluster .ao-main { padding: 4px 12px 4px 10px; gap: 8px; }
+.ao-cluster-faces { display: flex; padding-left: 8px; }
+.ao-cluster-faces > * { margin-left: -8px; }
+.ao-cluster-text { font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.ao-cluster-text span { font-weight: 400; color: var(--ao-ink-2); }
+
+/* someone who needs you, off the screen: a pointer at the edge */
+.ao-edge {
+  position: absolute; left: 0; top: 0; translate: -50% -50%; pointer-events: auto;
+  display: inline-flex; align-items: center; gap: 8px; min-height: 32px; max-width: 260px; padding: 0 12px 0 4px;
+  border-radius: 999px; background: #f0a015; color: #14171c; font-size: 12px; font-weight: 600;
+  white-space: nowrap; box-shadow: var(--ao-shadow-2);
+}
+.ao-edge-name { overflow: hidden; text-overflow: ellipsis; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ao-box, .ao-label { animation: none; transition: none; }
+}

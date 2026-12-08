@@ -1,0 +1,11 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+parity-out/
+.env
+.env.local
+.env.*.local
+.DS_Store
+*.svg
+!public/**/*.svg
