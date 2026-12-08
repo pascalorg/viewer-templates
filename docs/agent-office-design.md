@@ -153,7 +153,11 @@ settings.
   (AI Agent HQ's flight along the south facade up to its roof terrace) makes the ground round the
   building walkable, 3 m out, so agents leave by a door and walk round to its foot. Each floor's
   height is its highest slab's top (the terrace deck is 0.22 m up). A pergola or a gazebo blocks
-  only at its corner posts; sun loungers are seats. A spot inside its item whose nearest free cell
+  only at its corner posts; sun loungers are seats. How an agent sits is measured from each seat's
+  model (`view/agents/seatFit.ts`, on every layer Pascal draws on): the cushion's height front to
+  back, and the backrest's face and lean. The hip goes where the torso's back meets the backrest,
+  on the cushion there (the two settle in a few rounds), and the torso leans back with it; past
+  0.4 rad the agent lies back, legs straight, head raised. No backrest: on the cushion at the spot. A spot inside its item whose nearest free cell
   is closed in (a row of loungers) is walked to from the nearest free cell that can be reached.
   Tested on AI Agent HQ with a copy of its floor upstairs and a straight flight between, and on
   the project's revision 4 with the terrace (`tests/office/moves.test.ts`), and in the browser.
