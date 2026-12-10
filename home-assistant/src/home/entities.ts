@@ -155,7 +155,7 @@ export type Anchor = {
 }
 
 /** A room, as the floor field maps it: its floor rectangle in plan (x0, z0, x1, z1). */
-export type Area = { id: string; name: string; bounds: [number, number, number, number] }
+export type Area = { id: string; name: string; bounds: [number, number, number, number]; /** The floor (level node) it is on. */ levelId?: string }
 
 /** A device on the model: the entity it shows, and where. */
 export type HomeDevice = {
@@ -177,11 +177,20 @@ export type HomeDevice = {
 
 export const isOn = (e: HassEntity | undefined) => !!e && e.state !== 'off' && e.state !== 'unavailable' && e.state !== 'unknown'
 
-/** A light's colour: its RGB colour when it has one, otherwise its colour temperature. */
+/** Colour modes in which Home Assistant reports the light's colour as `rgb_color`, whatever
+    the bulb speaks natively (Hue and most Zigbee bulbs run in hs or xy). */
+const COLOUR_MODES = new Set(['hs', 'xy', 'rgb', 'rgbw', 'rgbww'])
+
+/** A light's colour: its RGB colour when it is in a colour mode, otherwise its colour temperature. */
 export function lightColor(e: HassEntity): string {
   const rgb = e.attributes.rgb_color as [number, number, number] | undefined
-  if (e.attributes.color_mode === 'rgb' && rgb) return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`
+  if (COLOUR_MODES.has(String(e.attributes.color_mode)) && Array.isArray(rgb)) return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`
   return kelvinColor(Number(e.attributes.color_temp_kelvin ?? 2700))
+}
+/** Whether the light reports a colour of its own (a colour, or a white's temperature), rather
+    than only a level: a dimmer's colour is a guess, and the lamp model's own white is a better one. */
+export function lightReportsColour(e: HassEntity): boolean {
+  return COLOUR_MODES.has(String(e.attributes.color_mode)) || e.attributes.color_temp_kelvin != null
 }
 /** Brightness 0..1 (Home Assistant reports 0..255). */
 export const lightLevel = (e: HassEntity) => (isOn(e) ? Number(e.attributes.brightness ?? 255) / 255 : 0)
@@ -265,7 +274,14 @@ export const FIELDS: Record<FieldKind, { label: string; unit: string; stops: Sto
 }
 export const fieldOf = (e: HassEntity): FieldKind | null => (String(e.attributes.device_class) in FIELDS ? (e.attributes.device_class as FieldKind) : null)
 
-export function fieldColor(kind: FieldKind, v: number) {
+/** A reading on its field's own scale: the scale is in °C, so a °F temperature is turned to °C first. */
+export function onFieldScale(kind: FieldKind, v: number, unit?: unknown): number {
+  return kind === 'temperature' && typeof unit === 'string' && /F$/i.test(unit.trim()) ? ((v - 32) * 5) / 9 : v
+}
+
+/** The colour of a reading; `unit` is the reading's own unit (a °F temperature is read as °F). */
+export function fieldColor(kind: FieldKind, value: number, unit?: unknown) {
+  const v = onFieldScale(kind, value, unit)
   const stops = FIELDS[kind].stops
   const x = Math.max(stops[0]![0], Math.min(stops[stops.length - 1]![0], v))
   let i = 0

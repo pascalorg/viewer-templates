@@ -2,15 +2,27 @@ import { useViewer } from '@pascal-app/viewer'
 import { Button, Popover, PopoverContent, PopoverTrigger, type ViewerSource } from '@pascal-app/viewer/ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { type Area, domainOf, type FieldKind, type HomeDevice } from './entities'
+import { type Anchor, type Area, domainOf, type FieldKind, type HomeDevice, skyFor } from './entities'
 import { useHass } from './hass/connection'
 import { HomeEffects, type PinRefs } from './HomeEffects'
+import { OutdoorSky, useMinute } from './sky/OutdoorSky'
+import { usePreviewEntities } from './sky/WeatherPreview'
+import { useAir, useAirWidget } from './sky/air'
+import { sunAt, useSkyLayer } from './sky/sky'
+import { defaultWeatherId } from './weather/weather'
+import { HomeAssistantLogo } from './HomeAssistantLogo'
 import { HomePanel } from './HomePanel'
+import { HomeSignIn, useSplashFade } from './Splash'
 import { anchorOf, type EntityInfo, entityInfos, type Link, linkHome, type LinkReport, wantsOf } from './link/match'
 import { formatReport } from './link/report'
-import { type GraphNodes, polygonOf, readThings, type Room, type Thing } from './link/scene'
-import { HomeNoir } from './sketch/HomeNoir'
+import { graphPlacement, type GraphNodes, polygonOf, readThings, type Room, type Thing, turnFacing } from './link/scene'
+import { HomeNoir, type SunPlace } from './sketch/HomeNoir'
 import { homeOf, linkOf, pickOf, readStore, ROOM_PICK, updateStore } from './storage'
+import { MediaEffect } from './effects/MediaEffects'
+import type { HassEntities } from './entities'
+import { useEntityFormatters } from './hass/names'
+import { TvWeatherControl } from './weather/TvWeatherControl'
+import { isTv, useTvWidgets } from './weather/weather'
 
 /* Home Assistant on a Pascal project: the visitor connects their own Home Assistant, its entities
    are linked to the plan's items (src/home/link), and the linked items get their effects, pins and
@@ -23,9 +35,9 @@ const FLOOR_Y = 0.05
     (a wall thermostat blows no air). */
 const QUIET_KINDS: ReadonlySet<string> = new Set(['thermostat', 'keypad', 'plug', 'sensor', 'other'])
 
-/** What the plan leaves out, as the lab has none: the ceilings over every room (the fans and lights
-    hung from them still draw), and the editor's start marker. */
-const HIDDEN_KINDS: ReadonlySet<string> = new Set(['ceiling', 'ceiling-grid', 'spawn'])
+/** What the plan leaves out: the editor's start marker. Ceilings draw on every floor, so a room
+    seen from inside has its ceiling, as in Pascal's own viewer. */
+const HIDDEN_KINDS: ReadonlySet<string> = new Set(['spawn'])
 
 /**
  * Answers the visitor gave, kept in this browser per project and Home Assistant, in the viewer's one
@@ -90,7 +102,7 @@ function areasOf(nodes: GraphNodes): Area[] {
     if (!poly.length) return []
     const xs = poly.map((p) => p[0])
     const zs = poly.map((p) => p[1])
-    return [{ id: n.id, name: n.name ?? n.id, bounds: [Math.min(...xs), Math.min(...zs), Math.max(...xs), Math.max(...zs)] as Area['bounds'] }]
+    return [{ id: n.id, name: n.name ?? n.id, bounds: [Math.min(...xs), Math.min(...zs), Math.max(...xs), Math.max(...zs)] as Area['bounds'], ...(n.parentId ? { levelId: n.parentId } : {}) }]
   })
 }
 
@@ -108,6 +120,44 @@ function drawnCentre(source: ViewerSource, t: Thing): [number, number, number] {
 export type Question =
   | { kind: 'area'; area: string; choices: Room[]; devices: number }
   | { kind: 'entity'; link: Link }
+
+/**
+ * Where a TV's screen goes and which way it faces. On a wall, the side of the wall its model is drawn
+ * on (a wall two rooms share has two). Standing (on a unit, the floor): whichever of the model's four
+ * sides looks most toward the middle of its room, as a TV is set facing the room, whatever way its
+ * model was built facing.
+ */
+function screenAnchor(t: Thing, nodes: GraphNodes, source: ViewerSource, areas: Area[]): Anchor {
+  const anchor: Anchor = { ...anchorOf(t, t.rooms[0]?.id ?? 'home'), position: drawnCentre(source, t) }
+  const [px, , pz] = anchor.position
+  const parent = nodes[t.id]?.parentId
+  if (parent && nodes[parent]?.type === 'wall') {
+    const [lx, , lz] = graphPlacement(nodes, t.id).position
+    if (Math.hypot(px - lx, pz - lz) > 0.01) anchor.rotationY = turnFacing(px - lx, pz - lz)
+    return anchor
+  }
+  const room = areas.find((a) => a.id === t.rooms[0]?.id)
+  if (!room) return anchor
+  const [x0, z0, x1, z1] = room.bounds
+  const dx = (x0 + x1) / 2 - px
+  const dz = (z0 + z1) / 2 - pz
+  if (Math.hypot(dx, dz) < 0.05) return anchor
+  // the anchor's turn faces (cos r, -sin r) on the plan (`turnFacing`)
+  let best = 0
+  let bestDot = -Infinity
+  for (let k = 0; k < 4; k++) {
+    const r = anchor.rotationY + (k * Math.PI) / 2
+    const dot = Math.cos(r) * dx - Math.sin(r) * dz
+    if (dot > bestDot) {
+      bestDot = dot
+      best = k
+    }
+  }
+  anchor.rotationY += (best * Math.PI) / 2
+  // a quarter turn swaps which of the model's sides is deep and which across
+  if (best % 2 && anchor.size) anchor.size = [anchor.size[2], anchor.size[1], anchor.size[0]]
+  return anchor
+}
 
 export type HomeLayer = ReturnType<typeof useHomeLayer>
 
@@ -130,6 +180,8 @@ export function useHomeLayer({ projectId, source, ready }: { projectId: string; 
   const linkAnswers = useAnswers('links', projectId, hassUrl)
   const roomAnswers = useAnswers('areas', projectId, hassUrl)
   const picks = linkAnswers.answers
+  // which TVs show the weather: kept with the links, per project and Home Assistant
+  useEffect(() => useTvWidgets.getState().bind(projectId, hassUrl), [projectId, hassUrl])
 
   const nodes = source.nodes as unknown as GraphNodes
   // items linked by hand are read even where the word table finds no device in them
@@ -162,8 +214,8 @@ export function useHomeLayer({ projectId, source, ready }: { projectId: string; 
     return links.flatMap((l): HomeDevice[] => {
       const t = l.thingId ? byId.get(l.thingId) : undefined
       if (t) {
-        const anchor = anchorOf(t, l.roomId ?? t.rooms[0]?.id ?? 'home')
-        return [{ entityId: l.entityId, nodeId: t.id, anchor: { ...anchor, position: drawnCentre(source, t) }, ...(QUIET_KINDS.has(t.kind) ? { effect: 'none' as const } : t.type === 'door' || t.type === 'window' ? { effect: 'model' as const } : {}) }]
+        const anchor = t.kind === 'tv' ? { ...screenAnchor(t, nodes, source, areas), area: l.roomId ?? t.rooms[0]?.id ?? 'home' } : { ...anchorOf(t, l.roomId ?? t.rooms[0]?.id ?? 'home'), position: drawnCentre(source, t) }
+        return [{ entityId: l.entityId, nodeId: t.id, anchor, ...(QUIET_KINDS.has(t.kind) ? { effect: 'none' as const } : t.type === 'door' || t.type === 'window' ? { effect: 'model' as const } : {}) }]
       }
       // what reads its room (a thermometer): a pin in the room. A device the plan does not draw stays
       // off the plan (the panel's Home tab), never an effect in mid-air
@@ -172,9 +224,17 @@ export function useHomeLayer({ projectId, source, ready }: { projectId: string; 
       const [x0, z0, x1, z1] = area.bounds
       return [{ entityId: l.entityId, anchor: { position: [(x0 + x1) / 2, 1.5, (z0 + z1) / 2], rotationY: 0, mount: 'wall', area: area.id } }]
     })
-  }, [ready, links, plan, areas, source])
+  }, [ready, links, plan, areas, source, nodes])
 
   const kept = useMemo(() => new Set(devices.flatMap((d) => (d.nodeId ? [d.nodeId] : []))), [devices])
+
+  // the plan's TVs Home Assistant drives none of: the weather can still go on their screens
+  const planTvs = useMemo(() => {
+    if (!ready) return []
+    return plan.things
+      .filter((t) => t.kind === 'tv' && !kept.has(t.id))
+      .map((t) => ({ id: t.id, label: t.label, anchor: screenAnchor(t, nodes, source, areas) }))
+  }, [ready, plan.things, kept, source, nodes, areas])
 
   // what can be offered to link: a device Home Assistant has now, never one it lists as unavailable
   // (offline or gone) or only keeps an entry for (`restored`: removed, or its integration not loaded)
@@ -212,7 +272,7 @@ export function useHomeLayer({ projectId, source, ready }: { projectId: string; 
   }, [report, links, infos])
 
   return {
-    status, connected: status === 'connected', entities, devices, areas, kept, links, questions, infos, things: plan.things, rooms: plan.rooms, source,
+    status, connected: status === 'connected', entities, devices, planTvs, areas, areaPairings: report.areas, kept, links, questions, infos, things: plan.things, rooms: plan.rooms, source,
     /** Links an entity to a thing by hand, or to nothing. */
     pick: linkAnswers.answer,
     /** Takes back a hand-made link: the matching decides again. */
@@ -226,24 +286,65 @@ export function useHomeLayer({ projectId, source, ready }: { projectId: string; 
   }
 }
 
-/** Inside the viewer's canvas: the wireframe over all but the linked items and the picked room, and their effects. */
-export function HomeScene({ home, pins, selected, layer, onPress, room = null, ready = true, onWarmed }: {
+/** Inside the viewer's canvas: the see-through walls, the picked room's outline, and the devices' effects. */
+export function HomeScene({ home, pins, selected, layer, onPress, room = null }: {
   home: HomeLayer
   pins: PinRefs
   selected: string | null
   layer: FieldKind | null
   onPress: (entityId: string) => void
-  /** The room picked in the explore panel: it develops into its own colours. */
+  /** The room picked in the explore panel: outlined on its floor. */
   room?: string | null
-  /** Whether the viewer has finished loading the scene (and draws it as it will from now on). */
-  ready?: boolean
-  /** Called once the room view's materials are built, after the scene is ready. */
-  onWarmed?: () => void
 }) {
+  const temperatureUnit = useHass((s) => s.temperatureUnit)
+  const location = useHass((s) => s.location)
+  const skyOn = useSkyLayer((s) => s.on)
+  // the weather preview (a debug mode) stands in for the weather and the sun while it is on
+  const entities = usePreviewEntities(home.entities)
+  const weatherId = home.connected ? defaultWeatherId(entities) : null
+  // the light follows the weather: clear, fair, cloudy or overcast (fair while it is unknown)
+  const condition = weatherId ? entities[weatherId]?.state : undefined
+  const sky = !condition || condition === 'unavailable' || condition === 'unknown' ? 'fair' : skyFor(condition)
+  const air = useAir(entities)
+  const airOn = useAirWidget((s) => s.sky)
+  // the floors shown, for the sky to find the roof: with a floor picked, it and those under it (the
+  // floors above step aside, out of the way, and must not lift the clouds); else every floor
+  const pickedLevel = useViewer((s) => s.selection.levelId)
+  const levelIds = useMemo(() => {
+    const all = Object.values(home.source.nodes as Record<string, { id?: string; type?: string; level?: number } | undefined>).flatMap((n) =>
+      n?.type === 'level' && n.id ? [{ id: n.id, level: n.level ?? 0 }] : [],
+    )
+    const picked = all.find((l) => l.id === pickedLevel)
+    return (picked ? all.filter((l) => l.level <= picked.level) : all).map((l) => l.id)
+  }, [home.source.nodes, pickedLevel])
+  const levels = useCallback(() => levelIds.flatMap((id) => home.source.objectFor(id) ?? []), [levelIds, home.source])
+  // true north on the plan, as Pascal's site keeps it (radians, clockwise from plan −z)
+  const northRotation = useMemo(() => {
+    const site = Object.values(home.source.nodes as Record<string, { type?: string; northRotation?: number } | undefined>).find((n) => n?.type === 'site')
+    return typeof site?.northRotation === 'number' ? site.northRotation : 0
+  }, [home.source.nodes])
+  // the key light comes from where the sun is: Home Assistant's `sun.sun` (the weather preview's hour
+  // while it is on), else worked out for the home's location; whole degrees, so it moves in steps
+  const sunEntity = home.connected ? entities['sun.sun'] : undefined
+  const minute = useMinute()
+  const sunPlace = useMemo<SunPlace | null>(() => {
+    const a = sunEntity?.attributes
+    const now = typeof a?.azimuth === 'number' && typeof a?.elevation === 'number'
+      ? { azimuth: a.azimuth, elevation: a.elevation }
+      : home.connected && location ? sunAt(new Date(minute * 60_000), location.latitude, location.longitude) : null
+    return now ? { azimuth: Math.round(now.azimuth), elevation: Math.round(now.elevation), northRotation } : null
+  }, [sunEntity, home.connected, location, minute, northRotation])
+  const sunKey = sunPlace ? `${sunPlace.azimuth}/${sunPlace.elevation}/${northRotation}` : ''
+  // the same place keeps the same object, so the light is not rebuilt every minute
+  const sun = useMemo(() => sunPlace, [sunKey])
   return (
     <>
-      <HomeNoir hide={HIDDEN_KINDS} keep={home.kept} onWarmed={onWarmed} ready={ready} room={room} source={home.source} />
-      {home.connected && <HomeEffects devices={home.devices} areas={home.areas} entities={home.entities} layer={layer} floorY={FLOOR_Y} pins={pins} selected={selected} onPress={onPress} />}
+      <HomeNoir sky={sky} sun={sun} hide={HIDDEN_KINDS} keep={home.kept} room={room} source={home.source} />
+      {home.connected && <HomeEffects devices={home.devices} areas={home.areas} entities={entities} layer={layer} temperatureUnit={temperatureUnit} levelOf={home.source.objectFor} precipitation={!skyOn} floorY={FLOOR_Y} pins={pins} selected={selected} onPress={onPress} />}
+      {home.connected && (skyOn || (airOn && air)) && home.areas.length > 0 && (
+        <OutdoorSky areas={home.areas} weather={weatherId ? entities[weatherId] : undefined} sun={entities['sun.sun']} northRotation={northRotation} location={location} levels={levels} air={airOn ? air : null} sky={skyOn} />
+      )}
+      {home.connected && home.planTvs.map((tv) => <PlanTvWeather key={tv.id} tv={tv} entities={entities} />)}
     </>
   )
 }
@@ -272,8 +373,8 @@ export function HomeOverlay({ home, title, owner = null, pins, selected, layer, 
     <>
       {/* the project and its author on the left: in the devices panel once connected, on their own before */}
       {!home.connected && (
-        <div className="pointer-events-auto absolute top-4 left-4 z-30 grid max-w-[min(20rem,calc(100vw-2rem))] gap-1 rounded-2xl border border-border/60 bg-background/90 px-4 py-3 shadow-lg backdrop-blur">
-          <b className="font-semibold leading-snug">{title}</b>
+        <div data-label-avoid className="pointer-events-auto absolute top-4 left-4 z-30 grid max-w-[min(20rem,calc(100vw-2rem))] gap-1 rounded-2xl border border-border/60 bg-background/90 px-4 py-3 shadow-lg backdrop-blur">
+          <b className="flex items-center gap-2 font-semibold leading-snug"><HomeAssistantLogo /><span className="min-w-0">{title}</span></b>
           {owner && <span className="truncate font-mono text-[10px] text-muted-foreground">By {owner}</span>}
         </div>
       )}
@@ -293,52 +394,22 @@ export function HomeOverlay({ home, title, owner = null, pins, selected, layer, 
 }
 
 function ConnectCard({ home }: { home: HomeLayer }) {
-  const { status, error, hassUrl, signIn, disconnect } = useHass()
-  const [address, setAddress] = useState(hassUrl)
-  useEffect(() => setAddress(hassUrl), [hassUrl])
-  const busy = status === 'redirecting' || status === 'connecting'
+  const disconnect = useHass((s) => s.disconnect)
   const linked = home.links.filter((l) => l.thingId).length
-
-  if (home.connected) {
-    return (
-      <div className="pointer-events-auto absolute bottom-4 left-4 z-30 flex items-center gap-2 rounded-full border border-border/60 bg-background/95 py-1.5 pr-1.5 pl-4 text-sm shadow-lg backdrop-blur">
+  // the whole screen until connected, the one thing to do first; then it fades out over the 3D
+  const signIn = useSplashFade(!home.connected)
+  return (
+    <>
+      {signIn.mounted && <HomeSignIn leaving={signIn.leaving} />}
+      {home.connected && (
+      <div data-label-avoid className="pointer-events-auto absolute bottom-4 left-4 z-30 flex items-center gap-2 rounded-xl border border-border/60 bg-background/95 py-1.5 pr-1.5 pl-4 text-sm shadow-lg backdrop-blur">
         <i className="size-2 rounded-full bg-[#3ddc97]" />
         <span className="text-muted-foreground">Home Assistant</span>
         <b className="font-medium">{linked} linked</b>
         <DisconnectButton onDisconnect={disconnect} />
       </div>
-    )
-  }
-  return (
-    // in the middle of the view until connected: the one thing to do first
-    <div className="pointer-events-auto absolute top-1/2 left-1/2 z-30 w-[min(20rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2">
-      <form
-          className="grid gap-3 rounded-2xl border border-border/60 bg-background/95 p-4 text-sm shadow-lg backdrop-blur"
-          onSubmit={(ev) => {
-            ev.preventDefault()
-            void signIn(address)
-          }}
-        >
-          <div className="grid gap-1">
-            <b className="font-medium">Connect Home Assistant</b>
-            <span className="text-muted-foreground text-xs">Your Home Assistant's address, as you open it in this browser. You sign in on its own page, in a window that opens.</span>
-          </div>
-          <input
-            aria-label="Home Assistant address"
-            className="h-9 rounded-full border border-border bg-background px-3.5 outline-none focus:border-foreground/40"
-            disabled={busy}
-            onChange={(ev) => setAddress(ev.target.value)}
-            placeholder="https://myhome.duckdns.org"
-            value={address}
-          />
-          <p aria-live="polite" className="min-h-4 text-[#ff4d4f] text-xs" role="alert">{error}</p>
-          <div className="flex justify-end gap-2">
-            <Button className="rounded-full" disabled={busy || !address.trim()} size="sm" type="submit">
-              {status === 'redirecting' ? 'Signing in…' : status === 'connecting' ? 'Connecting…' : 'Sign in'}
-            </Button>
-          </div>
-        </form>
-    </div>
+      )}
+    </>
   )
 }
 
@@ -382,7 +453,7 @@ function DisconnectButton({ onDisconnect }: { onDisconnect: () => void }) {
 }
 
 /** A card on the right, where a device's controls open. */
-const CARD = 'pointer-events-auto absolute top-[var(--card-top,1rem)] right-[var(--card-right,1rem)] z-30 grid w-[min(20rem,calc(100vw-2rem))] gap-3 rounded-2xl border border-border/60 bg-background/95 p-4 text-sm shadow-lg backdrop-blur'
+const CARD = 'ui-scroll pointer-events-auto absolute top-[var(--card-top,1rem)] right-[var(--card-right,1rem)] z-30 grid max-h-[calc(100%-var(--card-top,1rem)-var(--card-bottom,5rem))] w-[min(20rem,calc(100vw-2rem))] content-start gap-3 overflow-y-auto rounded-2xl border border-border/60 bg-background/95 p-4 text-sm shadow-lg backdrop-blur'
 const ROW = 'flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left hover:bg-foreground/8'
 
 /** Lights up a thing on the plan while a choice is pointed at, as Pascal's own hover does. */
@@ -411,7 +482,7 @@ function QuestionCard({ home }: { home: HomeLayer }) {
 
   if (q.kind === 'area') {
     return (
-      <div className={CARD}>
+      <div className={CARD} data-label-avoid>
         <div className="flex items-baseline justify-between gap-2">
           <b className="font-medium">Which room is "{q.area}"?</b>
           {counter}
@@ -438,7 +509,7 @@ function QuestionCard({ home }: { home: HomeLayer }) {
   const name = home.entities[link.entityId]?.attributes.friendly_name ?? link.entityId
   const canBlink = ['light', 'switch', 'fan', 'media_player'].includes(domainOf(link.entityId))
   return (
-    <div className={CARD}>
+    <div className={CARD} data-label-avoid>
       <div className="flex items-baseline justify-between gap-2">
         <b className="font-medium">Which one is {name}?</b>
         {counter}
@@ -501,7 +572,7 @@ function RoomCard({ home, roomId, onSelect }: { home: HomeLayer; roomId: string;
   const labelOf = (id: string) => things.get(id)?.label ?? nodes[id]?.name ?? nodes[id]?.asset?.name ?? 'an item'
 
   return (
-    <div className={CARD}>
+    <div className={CARD} data-label-avoid>
       <div className="grid min-w-0">
         <b className="truncate font-medium">{name}</b>
         <span className="text-muted-foreground text-xs">
@@ -567,6 +638,7 @@ function LinkCard({ home, itemId, onClose, roomId = null }: { home: HomeLayer; i
   const room = (roomId ? home.rooms.find((r) => r.id === roomId) : undefined) ?? null
   const linked = home.links.filter((l) => l.thingId === itemId)
   const nameOfEntity = (id: string) => home.entities[id]?.attributes.friendly_name ?? id
+  const formatters = useEntityFormatters()
   const labelOfThing = (id: string) => home.things.find((t) => t.id === id)?.label ?? nodes[id]?.name ?? 'another item'
   // how well a device fits this item: its kind first, then its room
   const score = useCallback((e: EntityInfo) => {
@@ -603,7 +675,7 @@ function LinkCard({ home, itemId, onClose, roomId = null }: { home: HomeLayer; i
   const unlinkedInRoom = inRoom.filter(({ e }) => !linked.some((l) => l.entityId === e.entity_id))
 
   return (
-    <div className={CARD}>
+    <div className={CARD} data-label-avoid>
       <div className="flex items-start justify-between gap-2">
         <div className="grid min-w-0">
           <b className="truncate font-medium">{label}</b>
@@ -611,6 +683,9 @@ function LinkCard({ home, itemId, onClose, roomId = null }: { home: HomeLayer; i
         </div>
         <Button className="rounded-full" onClick={onClose} size="sm" variant="ghost">Close</Button>
       </div>
+      {thing?.kind === 'tv' && !linked.some((l) => isTv(home.entities[l.entityId])) && (
+        <TvWeatherControl tvId={itemId} tvName={label} entities={home.entities} formatters={formatters} />
+      )}
       {linked.length > 0 && (
         <ul className="grid gap-1">
           {linked.map((l) => (
@@ -664,4 +739,15 @@ function blink(call: (domain: string, service: string, data: Record<string, unkn
   if (domain === 'light') return call('light', 'turn_on', { entity_id: entityId, flash: 'short' })
   call('homeassistant', 'toggle', { entity_id: entityId })
   window.setTimeout(() => call('homeassistant', 'toggle', { entity_id: entityId }), 1500)
+}
+
+/**
+ * A TV of the plan that Home Assistant drives none of, with the weather on: its screen, as a linked
+ * TV's (`MediaEffect`), standing in for a TV that is on and plays nothing.
+ */
+function PlanTvWeather({ tv, entities }: { tv: HomeLayer['planTvs'][number]; entities: HassEntities }) {
+  const on = useTvWidgets((s) => s.widgets[tv.id]?.widget === 'weather')
+  const entity = useMemo(() => ({ entity_id: tv.id, state: 'on', attributes: { device_class: 'tv', friendly_name: tv.label } }), [tv.id, tv.label])
+  if (!on) return null
+  return <MediaEffect entity={entity} device={{ entityId: tv.id, anchor: tv.anchor }} entities={entities} floorY={FLOOR_Y} />
 }

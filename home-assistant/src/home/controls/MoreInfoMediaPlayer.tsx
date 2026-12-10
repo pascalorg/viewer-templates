@@ -54,7 +54,26 @@ type MediaActionDropdownProps = {
 
 function MediaActionDropdown({ icon, label, value, options, onSelect }: MediaActionDropdownProps) {
   const [open, setOpen] = useState(false)
+  // which way the menu opens: toward the side of the card that has room for it, so a button
+  // near the card's left edge doesn't hang the menu out of the card (clipped, over the volume row).
+  // Solid, not glass (no backdrop-blur): it opens over other buttons, which must not show through.
+  const [place, setPlace] = useState<{ x: 'left' | 'right'; y: 'up' | 'down' }>({ x: 'right', y: 'up' })
   const containerRef = useRef<HTMLDivElement>(null)
+
+  const toggleOpen = () => {
+    const el = containerRef.current
+    if (!open && el) {
+      const btn = el.getBoundingClientRect()
+      const card = (el.closest('section, .ui-scroll') ?? document.body).getBoundingClientRect()
+      const menuW = 176 // min-w-44
+      const menuH = Math.min(208, options.length * 34 + 10) // max-h-52, about one row per option
+      setPlace({
+        x: btn.right - menuW >= card.left + 8 ? 'right' : 'left',
+        y: btn.top - menuH - 6 >= card.top ? 'up' : 'down',
+      })
+    }
+    setOpen((v) => !v)
+  }
 
   useEffect(() => {
     if (!open) return
@@ -85,7 +104,7 @@ function MediaActionDropdown({ icon, label, value, options, onSelect }: MediaAct
         title={label}
         aria-haspopup="listbox"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggleOpen}
         className="grid size-10 cursor-pointer place-items-center rounded-full bg-foreground/8 text-foreground transition-colors hover:bg-foreground/15 focus-visible:outline-2 focus-visible:outline-ring"
       >
         <MdiIcon path={icon} size={20} />
@@ -94,7 +113,7 @@ function MediaActionDropdown({ icon, label, value, options, onSelect }: MediaAct
         <div
           role="listbox"
           aria-label={label}
-          className="ui-scroll absolute right-0 bottom-[calc(100%+6px)] z-30 max-h-52 min-w-44 overflow-y-auto rounded-xl border border-border bg-background/95 p-1 shadow-lg backdrop-blur"
+          className={`ui-scroll absolute ${place.x === 'right' ? 'right-0' : 'left-0'} ${place.y === 'up' ? 'bottom-[calc(100%+6px)]' : 'top-[calc(100%+6px)]'} z-30 max-h-52 min-w-44 overflow-y-auto rounded-xl border border-border bg-background p-1 shadow-lg`}
         >
           {options.map((opt) => {
             const selected = opt.value === value
@@ -219,6 +238,11 @@ export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaP
   const mainControls = removeSecondaryStopControl(entity, controls)
   const stop = controls?.find((c) => c.action === 'media_stop')
   const secondaryStop = Boolean(stop && !mainControls?.includes(stop))
+  // Assumed-state players show play, pause and stop together. With the side buttons that row
+  // is wider than the card, so the big buttons get a line of their own instead of squeezing.
+  const mainButtonCount = (['media_play_pause', 'media_pause', 'media_play', 'media_stop'] as const)
+    .filter((action) => mainControls?.some((c) => c.action === action)).length
+  const stackTransport = mainButtonCount >= 3
 
   const active = stateActive(entity)
   const assumedState = a.assumed_state === true
@@ -341,7 +365,7 @@ export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaP
       <div className="flex w-full flex-col gap-5">
         {/* Main 5-column transport bar */}
         {controls && controls.length > 0 && (
-          <div className="flex items-center justify-between" dir="ltr">
+          <div className="flex flex-wrap items-center justify-between gap-y-4" dir="ltr">
             {(['repeat_set', 'media_previous_track'] as const).map((action) => {
               const control = controls.find((c) => c.action === action)
               return control ? (
@@ -351,16 +375,20 @@ export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaP
                   aria-label={actionLabel(control.action)}
                   title={actionLabel(control.action)}
                   onClick={() => void handleMediaControlClick(call, entity, control.action)}
-                  className="grid size-10 cursor-pointer place-items-center rounded-full text-foreground/85 transition-colors hover:bg-foreground/10 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                  className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-full text-foreground/85 transition-colors hover:bg-foreground/10 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   <MdiIcon path={control.icon} size={22} />
                 </button>
               ) : (
-                <span key={action} className="size-10" aria-hidden="true" />
+                <span key={action} className="size-10 shrink-0" aria-hidden="true" />
               )
             })}
 
-            <div className="flex items-center justify-center gap-2">
+            <div
+              className={`flex shrink-0 items-center justify-center gap-2 ${
+                stackTransport ? 'order-first basis-full' : ''
+              }`}
+            >
               {(['media_play_pause', 'media_pause', 'media_play', 'media_stop'] as const).map(
                 (action) => {
                   const control = mainControls?.find((c) => c.action === action)
@@ -372,7 +400,7 @@ export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaP
                       aria-label={actionLabel(control.action)}
                       title={actionLabel(control.action)}
                       onClick={() => void handleMediaControlClick(call, entity, control.action)}
-                      className="grid h-14 min-w-14 cursor-pointer place-items-center rounded-full bg-[#009ac7] px-4 text-white shadow-sm transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                      className="grid h-14 min-w-14 shrink-0 cursor-pointer place-items-center rounded-full bg-[#009ac7] px-4 text-white shadow-sm transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                     >
                       <MdiIcon path={control.icon} size={26} />
                     </button>
@@ -390,12 +418,12 @@ export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaP
                   aria-label={actionLabel(control.action)}
                   title={actionLabel(control.action)}
                   onClick={() => void handleMediaControlClick(call, entity, control.action)}
-                  className="grid size-10 cursor-pointer place-items-center rounded-full text-foreground/85 transition-colors hover:bg-foreground/10 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                  className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-full text-foreground/85 transition-colors hover:bg-foreground/10 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   <MdiIcon path={control.icon} size={22} />
                 </button>
               ) : (
-                <span key={action} className="size-10" aria-hidden="true" />
+                <span key={action} className="size-10 shrink-0" aria-hidden="true" />
               )
             })}
           </div>
@@ -481,7 +509,7 @@ export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaP
 
         {/* Secondary controls row: stop, source, sound mode, power */}
         {hasControlsRow && (
-          <div className="flex items-center justify-around gap-2">
+          <div className="flex flex-wrap items-center justify-around gap-2">
             {secondaryStop && stop && (
               <button
                 type="button"

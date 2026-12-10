@@ -135,8 +135,9 @@ body { @apply bg-background text-foreground font-sans; text-wrap: pretty; }
 /* Subtle architectural dot grid behind the mini floor plan and room thumbnail. */
 .ui-drafting-plate {
   background-color: color-mix(in srgb, var(--foreground) 3%, transparent);
+  /* Dot grid turned off for testing. Restore these two lines to bring it back:
   background-image: radial-gradient(color-mix(in srgb, var(--foreground) 15%, transparent) 0.75px, transparent 0.75px);
-  background-size: 12px 12px;
+  background-size: 12px 12px; */
 }
 /* Tooltip keyboard shortcut chip. */
 .ui-kbd-tip {
@@ -165,13 +166,17 @@ body { @apply bg-background text-foreground font-sans; text-wrap: pretty; }
   }
 }
 
-/* Live mini plan architectural ink draw-in animation per level change. */
+/* Live mini plan architectural ink draw-in animation per level change. The dash only exists while
+   the line draws in: it ends as a plain, unbroken stroke, because with non-scaling-stroke Chrome
+   measures the dash in screen pixels and a dash sized from SVG units leaves gaps at room corners. */
 .ui-plan-draw {
+  stroke-dasharray: var(--plan-len, 300);
   stroke-dashoffset: var(--plan-len, 300);
   animation: ui-plan-draw 500ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 @keyframes ui-plan-draw {
-  to { stroke-dashoffset: 0; }
+  99.9% { stroke-dasharray: var(--plan-len, 300); stroke-dashoffset: 0; }
+  100% { stroke-dasharray: none; stroke-dashoffset: 0; }
 }
 /* ── Explore panel link strip: icons whose labels slide out on hover (BrandHeader.tsx) ─── */
 .reveal-link {
@@ -209,7 +214,7 @@ body { @apply bg-background text-foreground font-sans; text-wrap: pretty; }
 .reveal-link.ui-dock-item:hover, .reveal-link.ui-dock-item:has(+ .ui-dock-item:hover), .reveal-link.ui-dock-item:hover + .ui-dock-item { transform: none; }
 @media (prefers-reduced-motion: reduce) { .reveal-link, .reveal-link-label { transition: none; } }
 @media (prefers-reduced-motion: reduce) {
-  .ui-plan-draw { animation: none; stroke-dashoffset: 0; }
+  .ui-plan-draw { animation: none; stroke-dasharray: none; stroke-dashoffset: 0; }
   .ui-dock-item { transition: none; }
   .ui-dock-item:hover, .ui-dock-item:active, .ui-dock-item:has(+ .ui-dock-item:hover), .ui-dock-item:hover + .ui-dock-item { transform: none; }
   .cover-moving-hint { animation: none; }
@@ -508,4 +513,44 @@ html.dark[data-ui-style="glass"] :is(.ui-glass, .tour-glass) {
   --muted-foreground: rgb(255 255 255 / 0.74);
   color: var(--foreground);
   text-shadow: 0 1px 2px rgb(0 0 0 / 0.45);
+}
+
+/* the loader and the sign-in (Splash.tsx) */
+@keyframes splash-bar { 0% { left: -33%; } 100% { left: 100%; } }
+@keyframes splash-dot { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+@keyframes splash-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+/* on its own layer from the start, so the fade needs no repaint when it begins */
+.splash-frame { will-change: opacity; }
+/* while a loading or sign-in screen is up, the plan's own controls (marked `data-label-avoid`) are
+   hidden: the sign-in lets the 3D show faintly through, and they would show with it (a second
+   light/dark switch behind the screen's own). They come back as the screen starts to fade. */
+html:has(.splash-frame:not(.splash-out)) [data-label-avoid] { visibility: hidden; }
+.splash { animation: splash-in 0.5s ease-out both; }
+/* connected: the sign-in fades away and its content lifts off, over the 3D (SIGN_IN_FADE_MS) */
+@keyframes splash-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes splash-out-content { from { opacity: 1; transform: none; filter: blur(0); } to { opacity: 0; transform: translateY(-10px) scale(0.98); filter: blur(4px); } }
+.splash-out { animation: splash-out 0.7s ease-in-out both; }
+.splash-out > :last-child { animation: splash-out-content 0.45s ease-in both; }
+.splash-bar { animation: splash-bar 1.3s cubic-bezier(0.6, 0, 0.4, 1) infinite; }
+.splash-dot { animation: splash-dot 1.6s ease-in-out infinite; }
+/* the grid fades out toward the edges */
+.splash-grid { mask-image: radial-gradient(ellipse 75% 70% at 50% 50%, #000 35%, transparent 100%); }
+@media (prefers-reduced-motion: reduce) {
+  .splash, .splash-bar, .splash-dot, .splash-out > :last-child { animation: none; }
+  .splash-out { animation-duration: 0.01s; }
+}
+
+/* Rooms control centre (RoomGrid.tsx): window pop-in, scrim fade and card stagger, off when motion is reduced. */
+@keyframes rooms-scrim-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes rooms-window-in { from { opacity: 0; transform: translateY(8px) scale(0.97); } to { opacity: 1; transform: none; } }
+@keyframes rooms-card-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes rooms-sheet-in { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: none; } }
+.rooms-scrim-in { animation: rooms-scrim-in 180ms ease-out both; }
+.rooms-window-in { animation: rooms-window-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.rooms-card-in { animation: rooms-card-in 280ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.rooms-sheet-in { animation: rooms-sheet-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.rooms-no-scrollbar::-webkit-scrollbar { display: none; }
+.rooms-no-scrollbar { scrollbar-width: none; }
+@media (prefers-reduced-motion: reduce) {
+  .rooms-scrim-in, .rooms-window-in, .rooms-card-in, .rooms-sheet-in { animation: none; }
 }

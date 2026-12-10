@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { passWheel } from './passWheel'
+import { HomeAssistantLogo } from './HomeAssistantLogo'
 import {
   openness,
   TOGGLE_DOMAINS,
@@ -50,6 +52,9 @@ import { MoreInfoLawnMower } from './controls/MoreInfoLawnMower'
 import { MoreInfoLight } from './controls/MoreInfoLight'
 import { MoreInfoLock } from './controls/MoreInfoLock'
 import { MoreInfoMediaPlayer } from './controls/MoreInfoMediaPlayer'
+import { TvWeatherControl } from './weather/TvWeatherControl'
+import { isTv } from './weather/weather'
+import { kindFromWords } from './link/classify'
 import { TvRemotePad, useRemoteFor } from './controls/TvRemotePad'
 import { MoreInfoInputBoolean, MoreInfoSiren, MoreInfoSwitch } from './controls/MoreInfoToggleDomains'
 import { MoreInfoUpdate } from './controls/MoreInfoUpdate'
@@ -64,14 +69,21 @@ import type { PinRefs } from './HomeEffects'
    Home Assistant's own controls for its domain, and the floor-field picker. Every control is a
    Home Assistant service call, shown at the foot of the card. */
 
-type Call = (domain: string, service: string, data: ServiceCall['data']) => Promise<boolean> | void
+export type Call = (domain: string, service: string, data: ServiceCall['data']) => Promise<boolean> | void
 
 const Svg = ({ children, className = 'size-4' }: { children: ReactNode; className?: string }) => (
   <svg viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
     {children}
   </svg>
 )
-function Icon({ e, className }: { e: HassEntity; className?: string }) {
+/** A fan its name calls a ceiling fan ("Bedroom ceiling fan", "ventilateur de plafond"), by the same
+    words linking uses, or that Home Assistant gives the ceiling fan icon. */
+function isCeilingFan(e: HassEntity): boolean {
+  if (e.attributes.icon === 'mdi:ceiling-fan' || e.attributes.icon === 'mdi:ceiling-fan-light') return true
+  return kindFromWords(`${nameOf(e)} ${e.entity_id.split('.')[1]?.replace(/_/g, ' ') ?? ''}`) === 'ceiling-fan'
+}
+
+export function Icon({ e, className }: { e: HassEntity; className?: string }) {
   const dc = e.attributes.device_class
   const I = (d: string) => <Svg className={className}><path d={d} /></Svg>
   switch (domainOf(e.entity_id)) {
@@ -127,7 +139,9 @@ function Icon({ e, className }: { e: HassEntity; className?: string }) {
       return <Svg className={className}><path d="M5 21V4h10v17M15 5l4 1v15M11 12h.01M3 21h18" /></Svg>
     }
     case 'light': return <Svg className={className}><path d="M12 2v5M5 13a7 7 0 0 1 14 0zM10 17a2 2 0 0 0 4 0" /></Svg>
-    case 'fan': return <Svg className={className}><circle cx="12" cy="12" r="1.6" /><path d="M12 10.4C9 7 10 3 13 3s3.5 4-1 7.4M13.6 12c3.4-3 7.4-2 7.4 1s-4 3.5-7.4-1M12 13.6c3 3.4 2 7.4-1 7.4s-3.5-4 1-7.4M10.4 12C7 15 3 14 3 11s4-3.5 7.4 1" /></Svg>
+    case 'fan':
+      if (isCeilingFan(e)) return <Svg className={className}><path transform="translate(0 3.5)" d="M12 3v3.5M8.5 6.5h7l-1 3.5h-5zM9 8C5.5 7.4 2 8.2 2 9.5s3.5 2.1 7 1M15 8c3.5-.6 7 .2 7 1.5s-3.5 2.1-7 1M9.5 10v1.5a2.5 2.5 0 0 0 5 0V10" /></Svg>
+      return <Svg className={className}><circle cx="12" cy="12" r="1.6" /><path d="M12 10.4C9 7 10 3 13 3s3.5 4-1 7.4M13.6 12c3.4-3 7.4-2 7.4 1s-4 3.5-7.4-1M12 13.6c3 3.4 2 7.4-1 7.4s-3.5-4 1-7.4M10.4 12C7 15 3 14 3 11s4-3.5 7.4 1" /></Svg>
     case 'climate': return <Svg className={className}><rect x="2.5" y="4" width="19" height="9" rx="2" /><path d="M6 10h12M7 16.5c0 1.5-1.5 1.5-1.5 3M12 16.5c0 1.5-1.5 1.5-1.5 3M17 16.5c0 1.5-1.5 1.5-1.5 3" /></Svg>
     default: {
       const k = fieldOf(e)
@@ -139,7 +153,7 @@ function Icon({ e, className }: { e: HassEntity; className?: string }) {
 }
 const Power = () => <Svg><path d="M12 3v9M6.3 7.3a8 8 0 1 0 11.4 0" /></Svg>
 
-const HIDE_HEADER_SWITCH = new Set([
+export const HIDE_HEADER_SWITCH = new Set([
   'climate',
   'light',
   'fan',
@@ -158,7 +172,7 @@ const HIDE_HEADER_SWITCH = new Set([
   'siren',
 ])
 
-const toggles = (e: HassEntity) => {
+export const toggles = (e: HassEntity) => {
   const d = domainOf(e.entity_id)
   if (d === 'climate') {
     return (
@@ -170,7 +184,7 @@ const toggles = (e: HassEntity) => {
   return TOGGLE_DOMAINS.includes(d)
 }
 /** Whether the pin and icon show the device's colour: on, open, working, or (sensors) always. */
-function lit(e: HassEntity) {
+export function lit(e: HassEntity) {
   switch (domainOf(e.entity_id)) {
     case 'sensor':
     case 'binary_sensor':
@@ -192,7 +206,7 @@ function lit(e: HassEntity) {
   }
 }
 
-function Switch({ on, label, onChange }: { on: boolean; label: string; onChange: () => void }) {
+export function Switch({ on, label, onChange }: { on: boolean; label: string; onChange: () => void }) {
   return (
     <button type="button" role="switch" aria-checked={on} aria-label={label} onClick={onChange}
       className={`relative h-6 w-10 shrink-0 rounded-full transition-colors ${on ? 'bg-foreground' : 'bg-foreground/20'}`}>
@@ -302,11 +316,12 @@ function MediaPlayerWithRemote({ e, entities, call, formatters }: { e: HassEntit
     <div className="flex flex-col gap-5">
       <MoreInfoMediaPlayer entity={e} call={call} formatters={formatters} />
       {remote && <TvRemotePad remote={remote} call={call} />}
+      {isTv(e) && <TvWeatherControl tvId={e.entity_id} tvName={nameOf(e)} entities={entities} formatters={formatters} />}
     </div>
   )
 }
 
-function Controls({ e, entities, call, formatters, history, layer, onLayer, onSelect, areas, isLab }: { e: HassEntity; entities: HassEntities; call: Call; formatters: EntityFormatters; history: number[]; layer: FieldKind | null; onLayer: (k: FieldKind | null) => void; onSelect: (id: string | null) => void; areas: Area[]; isLab: boolean }) {
+export function Controls({ e, entities, call, formatters, history, layer, onLayer, onSelect, areas, isLab }: { e: HassEntity; entities: HassEntities; call: Call; formatters: EntityFormatters; history: number[]; layer: FieldKind | null; onLayer: (k: FieldKind | null) => void; onSelect: (id: string | null) => void; areas: Area[]; isLab: boolean }) {
   const id = e.entity_id
   const a = e.attributes
   const d = domainOf(id)
@@ -614,7 +629,7 @@ function Controls({ e, entities, call, formatters, history, layer, onLayer, onSe
 }
 
 /** Samples every sensor once a second, for the sparklines (a minute of history). */
-function useHistory(entities: HassEntities) {
+export function useHistory(entities: HassEntities) {
   const ref = useRef(entities)
   ref.current = entities
   const [hist, setHist] = useState<Record<string, number[]>>({})
@@ -683,7 +698,17 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
   const sel = selected ? entities[selected] : undefined
   const active = devices.filter((d) => entities[d.entityId] && toggles(entities[d.entityId]!) && isOn(entities[d.entityId]))
   const switchable = devices.filter((d) => entities[d.entityId] && toggles(entities[d.entityId]!))
-  const layers = (Object.keys(FIELDS) as FieldKind[]).filter((k) => Object.values(entities).some((e) => fieldOf(e) === k))
+  const roomsWithDevices = areas
+    .map((area) => ({ area, here: devices.filter((d) => d.anchor.area === area.id).map((d) => entities[d.entityId]).filter((e): e is HassEntity => !!e) }))
+    .filter(({ here }) => here.length > 0)
+  // the floor colours a room only from a sensor linked in it, so offer only what such a sensor can show
+  const placedSensors = roomsWithDevices.flatMap(({ here }) => here).filter((e) => domainOf(e.entity_id) === 'sensor' && Number.isFinite(Number(e.state)))
+  const layers = (Object.keys(FIELDS) as FieldKind[]).filter((k) => placedSensors.some((e) => fieldOf(e) === k))
+  // a picked layer whose sensor went away (unlinked, unavailable) turns the floor back to nothing
+  const layerGone = layer != null && !layers.includes(layer)
+  useEffect(() => {
+    if (layerGone) onLayer(null)
+  }, [layerGone, onLayer])
   const lastGroup = useRef<string | null>(null)
   const [menu, setMenu] = useState<{ ids: string[]; x: number; y: number } | null>(null)
 
@@ -721,6 +746,7 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
         const on = lit(e)
         return (
           <button key={d.entityId} type="button" ref={(el) => void (pins.current[d.entityId] = el)} data-entity={d.entityId}
+            onWheel={passWheel}
             aria-label={focused && toggles(e) ? `Turn ${nameOf(e)} ${isOn(e) ? 'off' : 'on'}` : `Open ${nameOf(e)}`}
             onClick={(ev) => {
               // a grouped pin zooms in on its group, so its pins spread apart; clicked again
@@ -781,21 +807,25 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
       )}
 
       {/* the device list, by room */}
-      {/* ends above the Home Assistant pill at the bottom left (bottom-4, about 3rem tall) */}
-      <aside aria-label="Devices" className="pointer-events-auto absolute top-4 left-4 flex max-h-[calc(100%-6rem)] w-72 flex-col overflow-hidden rounded-2xl border border-border/60 bg-background/90 shadow-lg backdrop-blur">
+      {/* ends above the Home Assistant bar at the bottom left (bottom-4, about 3rem tall) */}
+      <aside aria-label="Devices" data-label-avoid className="pointer-events-auto absolute top-4 left-4 flex max-h-[calc(100%-6rem)] w-72 flex-col overflow-hidden rounded-2xl border border-border/60 bg-background/90 shadow-lg backdrop-blur">
         <header className="grid gap-1 border-border/60 border-b px-4 py-3">
-          <b className="font-semibold leading-snug">{title}</b>
+          <b className="flex items-center gap-2 font-semibold leading-snug"><HomeAssistantLogo /><span className="min-w-0">{title}</span></b>
           {owner && <span className="truncate font-mono text-[10px] text-muted-foreground">By {owner}</span>}
           <span className="mt-0.5 flex items-center gap-1.5 text-muted-foreground text-xs"><i className="size-1.5 rounded-full bg-emerald-400" />{active.length} of {switchable.length} on</span>
         </header>
         {/* only what is linked to the plan, by room: a device is linked by clicking its furniture */}
         <div className="ui-scroll overflow-y-auto py-1">
-          {areas.map((area) => (
+          {/* rooms with nothing linked in them are left out */}
+          {roomsWithDevices.map(({ area, here }) => (
             <section key={area.id} aria-label={area.name}>
               <h3 className="px-4 pt-2 pb-1 font-medium text-muted-foreground text-xs">{area.name}</h3>
-              {devices.filter((d) => d.anchor.area === area.id).map((d) => entities[d.entityId] && row(entities[d.entityId]!))}
+              {here.map((e) => row(e))}
             </section>
           ))}
+          {roomsWithDevices.length === 0 && (
+            <p className="m-0 px-4 py-3 text-muted-foreground text-xs leading-relaxed">No devices linked yet. Click a piece of furniture in the 3D view to link a device to it.</p>
+          )}
         </div>
         {layers.length > 0 && (
           <footer className="border-border/60 border-t px-3 py-3">
@@ -807,7 +837,7 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
 
       {/* the selected device's card */}
       {sel && (
-        <section key={sel.entity_id} aria-label={`${nameOf(sel)} controls`} className="ui-scroll pointer-events-auto absolute top-[var(--card-top,1rem)] right-[var(--card-right,1rem)] flex max-h-[calc(100%-var(--card-top,1rem)-1rem)] w-80 flex-col gap-4 overflow-y-auto rounded-2xl border border-border/60 bg-background/90 p-4 shadow-lg backdrop-blur">
+        <section key={sel.entity_id} aria-label={`${nameOf(sel)} controls`} data-label-avoid className="ui-scroll pointer-events-auto absolute top-[var(--card-top,1rem)] right-[var(--card-right,1rem)] z-30 flex max-h-[calc(100%-var(--card-top,1rem)-var(--card-bottom,5rem))] w-80 flex-col gap-4 overflow-y-auto rounded-2xl border border-border/60 bg-background/90 p-4 shadow-lg backdrop-blur">
           <header className="flex items-center gap-3">
             <button type="button" onClick={() => onSelect(null)} aria-label="Back to all devices" className="grid size-8 place-items-center rounded-full hover:bg-foreground/5">
               <Svg><path d="m15 18-6-6 6-6" /></Svg>

@@ -1,12 +1,12 @@
-import { Box, EyeOff, Moon, Settings, Sparkles, Square, Sun, Volume2, VolumeX } from 'lucide-react'
+import { Moon, Settings, Sparkles, Square, Sun, Volume2, VolumeX } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { type RenderQualityChoice, useViewer } from '@pascal-app/viewer'
 import { useSoundsOn } from '../sound'
-import { choosePlanEdges, chooseTheme, chooseUiStyle, isDark, planEdges, type UiStyle, uiStyle } from '../../theme'
+import { chooseTheme, chooseUiStyle, isDark, type UiStyle, uiStyle } from '../../theme'
 
 /** The theme and the interface's style as they are now, following every change. */
 function useLook() {
-  const read = () => ({ dark: isDark(), style: uiStyle(), edges: planEdges() })
+  const read = () => ({ dark: isDark(), style: uiStyle() })
   const [look, setLook] = useState(read)
   useEffect(() => {
     const sync = () => setLook(read())
@@ -22,13 +22,13 @@ function useLook() {
 }
 
 /**
- * A round settings button, and over it the settings panel: light or dark plan and interface, the
- * interface's style, solid or glass, and the plan's edge lines, hidden or shown. The choices are
- * kept in this browser (`theme.ts`).
+ * A round settings button, and over it the settings panel: the interface's style, solid or glass,
+ * and the plan's edge lines, hidden or shown. Light or dark is its own switch (`ThemeSwitch`). The
+ * choices are kept in this browser (`theme.ts`).
  */
 export function SettingsMenu({ className = '' }: { className?: string }) {
   const [open, setOpen] = useState(false)
-  const { dark, style, edges } = useLook()
+  const { style } = useLook()
   const [sounds, setSounds] = useSoundsOn()
   // Pascal's own quality tiers, as the immersive viewer offers them: Auto follows the device
   const quality = useViewer((s) => s.renderQuality)
@@ -64,17 +64,9 @@ export function SettingsMenu({ className = '' }: { className?: string }) {
           role="dialog"
         >
           <p className="mb-3 font-semibold text-sm">Settings</p>
-          <Choice label="Appearance">
-            <Option active={!dark} icon={<Sun className="h-3.5 w-3.5" />} label="Light" onClick={() => chooseTheme(false)} />
-            <Option active={dark} icon={<Moon className="h-3.5 w-3.5" />} label="Dark" onClick={() => chooseTheme(true)} />
-          </Choice>
           <Choice label="Interface">
             <Option active={style === 'solid'} icon={<Square className="h-3.5 w-3.5" />} label="Solid" onClick={() => pick('solid')} />
             <Option active={style === 'glass'} icon={<Sparkles className="h-3.5 w-3.5" />} label="Glass" onClick={() => pick('glass')} />
-          </Choice>
-          <Choice label="Wireframe edges">
-            <Option active={!edges} icon={<EyeOff className="h-3.5 w-3.5" />} label="Hidden" onClick={() => choosePlanEdges(false)} />
-            <Option active={edges} icon={<Box className="h-3.5 w-3.5" />} label="Shown" onClick={() => choosePlanEdges(true)} />
           </Choice>
           <Choice columns={4} detail={qualityChoice === 'auto' ? `Auto (${quality})` : quality} label="Quality">
             {QUALITIES.map((q) => (
@@ -98,6 +90,36 @@ export function SettingsMenu({ className = '' }: { className?: string }) {
         <Settings aria-hidden="true" className={`h-4 w-4 transition-transform duration-300 ${open ? 'rotate-90' : ''}`} />
       </button>
     </div>
+  )
+}
+
+/**
+ * Light or dark, as a switch beside the settings button: a sun and a moon, the knob over the one in
+ * use. No words: the icons say it, and a click flips it.
+ */
+export function ThemeSwitch() {
+  const { dark } = useLook()
+  return (
+    <button
+      aria-checked={dark}
+      aria-label="Dark mode"
+      className="relative flex h-10 w-[4.5rem] items-center rounded-full border border-border/60 bg-background/95 p-1 text-foreground shadow-elevation-4 backdrop-blur-xl transition-colors hover:bg-background focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 pointer-events-auto"
+      onClick={() => chooseTheme(!dark)}
+      role="switch"
+      type="button"
+    >
+      {/* the knob, under the icon in use */}
+      <span
+        aria-hidden="true"
+        className={`absolute top-1 left-1 size-8 rounded-full bg-foreground shadow transition-transform duration-300 ease-out ${dark ? 'translate-x-8' : ''}`}
+      />
+      <span aria-hidden="true" className={`relative grid size-8 place-items-center transition-colors duration-300 ${dark ? 'text-muted-foreground' : 'text-background'}`}>
+        <Sun className="h-4 w-4" />
+      </span>
+      <span aria-hidden="true" className={`relative grid size-8 place-items-center transition-colors duration-300 ${dark ? 'text-background' : 'text-muted-foreground'}`}>
+        <Moon className="h-4 w-4" />
+      </span>
+    </button>
   )
 }
 
