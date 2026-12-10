@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { and, float, Fn, If, int, length, Loop, mix, mrt, oneMinus, output, positionWorld, pow, screenSize, screenUV, select, smoothstep, uniform, uniformArray, uv, vec2, vec4 } from 'three/tsl'
 import { MeshBasicNodeMaterial, MeshPhysicalNodeMaterial, MeshStandardNodeMaterial, type NodeMaterial } from 'three/webgpu'
+import { buildRoomCutPlan, createWallUnbatcher, evaluateRoomCut, type RoomCutPlan } from './roomCut'
 import { type DevelopRoom, insideOutline, roomOf } from './roomInk'
 import { sunLook, useSunVignette } from './sunLook'
 
@@ -26,28 +27,28 @@ import { sunLook, useSunVignette } from './sunLook'
  * poisons the WebGPU render context (see `glassMaterial` in `@pascal-app/viewer`'s materials).
  */
 
-const RESCAN_INTERVAL_S = 0.5
-const NO_RAYCAST = () => {}
+export const RESCAN_INTERVAL_S = 0.5
+export const NO_RAYCAST = () => {}
 
 /** Where a picked room's storey cuts its walls open, above the room's floor (m): minimal's `cutHeight`. */
-const CUT_HEIGHT = 0.3
+export const CUT_HEIGHT = 0.3
 /** The cut's height while no room is picked: above anything a home has. */
-const NO_CUT = 1e6
+export const NO_CUT = 1e6
 /** Walls and what is set in or along them (`onWall`). */
-const CUT_KINDS = new Set(['wall', 'door', 'window', 'garage-door', 'fence', 'fence-gate', 'column'])
+export const CUT_KINDS = new Set(['wall', 'door', 'window', 'garage-door', 'fence', 'fence-gate', 'column'])
 /**
  * What the room cut opens: the storey's walls, fences and columns themselves, and what is set in
  * or hung on them, except the picked room's own (`ownedByRoom`): its doors, windows and gates, and
  * what hangs on its walls, stay whole, standing in the cut walls, so they can still be seen,
  * clicked and linked, and show their state (a door opening, blinds closing).
  */
-const CUT_SOLIDS = new Set(['wall', 'fence', 'column'])
+export const CUT_SOLIDS = new Set(['wall', 'fence', 'column'])
 /**
  * Pascal's merged copy of a storey's walls (`@pascal-app/nodes` wall batching): once 8 or more of
  * a storey's walls share one set of finishes (outer walls, typically), they draw from this one mesh,
  * owned by the level, and their own meshes are taken off the scene layer. It is cut with them.
  */
-const WALL_BATCH = 'wall-batch'
+export const WALL_BATCH = 'wall-batch'
 /** Set in a wall: what counts as the room's when it sits in one of the room's own walls. */
 const ROOM_OPENING_KINDS = new Set(['door', 'window', 'garage-door', 'fence-gate'])
 /** How far from a room's outline an opening's middle may be and still be in the room's wall (m). */
@@ -60,7 +61,7 @@ const _keptMiddle = new THREE.Vector3()
  * whose middle lies on the room's outline, within `OPENING_REACH`; anything else on a wall, whose
  * middle lies inside the room (so what hangs on the far side of a shared wall is not).
  */
-function ownedByRoom(mesh: THREE.Mesh, kind: string | null | undefined, outline: readonly [number, number][]): boolean {
+export function ownedByRoom(mesh: THREE.Mesh, kind: string | null | undefined, outline: readonly [number, number][]): boolean {
   const geometry = mesh.geometry
   if (!geometry.boundingBox) geometry.computeBoundingBox()
   if (!geometry.boundingBox) return false
@@ -81,19 +82,43 @@ function ownedByRoom(mesh: THREE.Mesh, kind: string | null | undefined, outline:
 }
 
 /** How many frames after a cut opens or closes everything is restyled every frame. */
-const CUT_BURST_FRAMES = 45
+export const CUT_BURST_FRAMES = 45
 /** How many frames after Pascal last rebuilt something (or moved a door or window) a cut storey is restyled every frame. */
-const REBUILD_BURST_FRAMES = 40
+export const REBUILD_BURST_FRAMES = 40
 
 /** The walls of a storey (all walls when it is unknown). */
-function storeyWalls(source: ViewerSource, levelId: string | null): string[] {
+export function storeyWalls(source: ViewerSource, levelId: string | null): string[] {
   const nodes = source.nodes as unknown as Record<string, { type?: string; parentId?: string | null } | undefined>
   return Object.entries(nodes)
     .filter(([, node]) => node?.type === 'wall' && (levelId == null || node.parentId === levelId))
     .map(([id]) => id)
 }
 
-const cutCache = new WeakMap<THREE.Material, THREE.Material>()
+/** Texture map slots that `NodeMaterial.clone()` can drop on the WebGPU backend (same list as Pascal's `wall-materials.ts`). */
+const TEXTURE_MAP_KEYS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap', 'displacementMap', 'alphaMap', 'lightMap'] as const
+
+/** Per-mount cache of cut material clones so switching modes never leaks materials or binds a stale `cutY` uniform. */
+export type CutCache = {
+  entries: Map<THREE.Material, { cut: THREE.Material; map: unknown }>
+  stale: THREE.Material[]
+  dispose(): void
+}
+
+export function createCutCache(): CutCache {
+  const entries = new Map<THREE.Material, { cut: THREE.Material; map: unknown }>()
+  const stale: THREE.Material[] = []
+  return {
+    entries,
+    stale,
+    dispose() {
+      for (const { cut } of entries.values()) cut.dispose()
+      entries.clear()
+      for (const m of stale) m.dispose()
+      stale.length = 0
+    },
+  }
+}
+
 /** The room cut's height, a float uniform (`kit.cutY`). */
 type CutUniform = Parameters<typeof positionWorld.y.lessThan>[0]
 
@@ -102,14 +127,22 @@ type CutUniform = Parameters<typeof positionWorld.y.lessThan>[0]
  * cloned; a plain three.js one is copied into its node twin first. Hit boxes and anything else are
  * left as they are. Single-sided, as every material here: the cut walls' tops are one flat lid (`wallLid`).
  */
-function cutSurface(source: THREE.Material, cutY: CutUniform): THREE.Material {
+function cutSurface(source: THREE.Material, cutY: CutUniform, cache: CutCache): THREE.Material {
   if (source.visible === false) return source
-  const known = cutCache.get(source)
-  if (known) return known
+  const sourceMap = (source as THREE.MeshStandardMaterial).map ?? null
+  const known = cache.entries.get(source)
+  if (known && known.map === sourceMap) return known.cut
+  if (known) cache.stale.push(known.cut)
   let made: NodeMaterial
   try {
-    if ((source as NodeMaterial).isNodeMaterial) made = source.clone() as NodeMaterial
-    else if ((source as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial) {
+    if ((source as NodeMaterial).isNodeMaterial) {
+      made = source.clone() as NodeMaterial
+      // Re-attach texture maps the WebGPU NodeMaterial clone drops.
+      for (const key of TEXTURE_MAP_KEYS) {
+        const tex = (source as unknown as Record<string, unknown>)[key]
+        if (tex) (made as unknown as Record<string, unknown>)[key] = tex
+      }
+    } else if ((source as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial) {
       made = new MeshPhysicalNodeMaterial()
       THREE.MeshPhysicalMaterial.prototype.copy.call(made, source as THREE.MeshPhysicalMaterial)
     } else if ((source as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
@@ -123,7 +156,7 @@ function cutSurface(source: THREE.Material, cutY: CutUniform): THREE.Material {
   made.maskNode = made.maskNode ? and(made.maskNode as typeof below, below) : below
   made.userData.__tourNoir = true
   made.userData.__cutOf = source
-  cutCache.set(source, made)
+  cache.entries.set(source, { cut: made, map: sourceMap })
   return made
 }
 
@@ -138,7 +171,7 @@ const LID_WELD = 1e-4
  * Walls drawn in layers (a body and its finishes) give outlines that overlap: one flat tone, so
  * they read as one.
  */
-function wallLid(walls: THREE.Mesh[], y: number): THREE.BufferGeometry | null {
+export function wallLid(walls: THREE.Mesh[], y: number): THREE.BufferGeometry | null {
   const out: number[] = []
   const key = (x: number, z: number) => `${Math.round(x / LID_WELD)},${Math.round(z / LID_WELD)}`
   for (const mesh of walls) {
@@ -215,8 +248,8 @@ function wallLid(walls: THREE.Mesh[], y: number): THREE.BufferGeometry | null {
 }
 
 /** A mesh's material (or each of its materials) cut by the room cut. */
-function cutMaterials(material: THREE.Material | THREE.Material[], cutY: CutUniform) {
-  return Array.isArray(material) ? material.map((m) => cutSurface(m, cutY)) : cutSurface(material, cutY)
+export function cutMaterials(material: THREE.Material | THREE.Material[], cutY: CutUniform, cache: CutCache) {
+  return Array.isArray(material) ? material.map((m) => cutSurface(m, cutY, cache)) : cutSurface(material, cutY, cache)
 }
 
 /**
@@ -312,10 +345,9 @@ function createFade(backdrop: Parameters<typeof mix>[1], fade: number) {
   return { amount, strength, patch, has, unpatchAll, room }
 }
 
-const fadeTwins = new WeakMap<THREE.Material, THREE.Material>()
-/** A plain three.js material's node twin, made once and shared, so the fade can go on it. */
-function fadeTwin(source: THREE.Material, fade: Fade): THREE.Material {
-  const known = fadeTwins.get(source)
+/** A plain three.js material's node twin, made once per kit and disposed on unmount, so the fade can go on it. */
+function fadeTwin(source: THREE.Material, fade: Fade, twins: Map<THREE.Material, THREE.Material>): THREE.Material {
+  const known = twins.get(source)
   if (known) return known
   let made: NodeMaterial
   try {
@@ -331,7 +363,7 @@ function fadeTwin(source: THREE.Material, fade: Fade): THREE.Material {
   }
   made.userData.__fadeOf = source
   fade.patch(made)
-  fadeTwins.set(source, made)
+  twins.set(source, made)
   return made
 }
 
@@ -340,14 +372,14 @@ function fadeTwin(source: THREE.Material, fade: Fade): THREE.Material {
  * swapped for their node twins (shared, so batches stay batched). Hit boxes, hidden materials and
  * the plan's own are left alone. Returns what the mesh should wear.
  */
-function fadeMaterials(material: THREE.Material | THREE.Material[], fade: Fade, twins: boolean): THREE.Material | THREE.Material[] {
+function fadeMaterials(material: THREE.Material | THREE.Material[], fade: Fade, twins: Map<THREE.Material, THREE.Material> | null): THREE.Material | THREE.Material[] {
   const one = (m: THREE.Material): THREE.Material => {
     if (!m || m.visible === false || isTourMaterial(m) || fade.has(m)) return m
     if ((m as NodeMaterial).isNodeMaterial) {
       fade.patch(m as NodeMaterial)
       return m
     }
-    return twins ? fadeTwin(m, fade) : m
+    return twins ? fadeTwin(m, fade, twins) : m
   }
   return Array.isArray(material) ? material.map(one) : one(material)
 }
@@ -459,7 +491,7 @@ function tourAppearance(dark: boolean, sky: SkyCover, sun: SunPlace | null) {
 /** 'none': a surface left out of the drawing (a ceiling), whose children (the fans hung from it) still draw. */
 type NoirRole = 'wall' | 'floor' | 'item' | 'glass' | 'ground' | 'none'
 
-type NodeLike = {
+export type NodeLike = {
   id?: string
   type?: string
   parentId?: string | null
@@ -482,9 +514,11 @@ type MeshStash = {
   levelId?: string | null
   /** Hung on or set in something the room cut opens (a mirror on a wall): cut with it. */
   onWall?: boolean
+  /** Owning wall, fence or column node id (`CUT_SOLIDS`), used by the view-dependent room cut. */
+  solidId?: string | null
 }
 
-type NodeOwner = {
+export type NodeOwner = {
   id: string
   kind: string
   levelId: string | null
@@ -513,7 +547,7 @@ function findNodeLevelId(nodeId: string, nodes: Record<string, NodeLike | undefi
   return null
 }
 
-function buildLiveOwnerMap(nodes: Record<string, NodeLike | undefined>): Map<THREE.Object3D, NodeOwner> {
+export function buildLiveOwnerMap(nodes: Record<string, NodeLike | undefined>): Map<THREE.Object3D, NodeOwner> {
   const map = new Map<THREE.Object3D, NodeOwner>()
   for (const [id, obj] of sceneRegistry.nodes) {
     const node = nodes[id]
@@ -621,25 +655,25 @@ function materialLooksGlass(mat: THREE.Material | THREE.Material[] | null | unde
 }
 
 /** One of the tour's own materials, never a mesh's own. */
-function isTourMaterial(mat: THREE.Material | THREE.Material[] | null | undefined): boolean {
+export function isTourMaterial(mat: THREE.Material | THREE.Material[] | null | undefined): boolean {
   const list = Array.isArray(mat) ? mat : mat ? [mat] : []
   return list.some((entry) => entry?.userData?.__tourNoir === true)
 }
 
-function materialIsInvisibleHitbox(mat: THREE.Material | THREE.Material[] | null | undefined): boolean {
+export function materialIsInvisibleHitbox(mat: THREE.Material | THREE.Material[] | null | undefined): boolean {
   if (!mat) return true
   const list = Array.isArray(mat) ? mat : [mat]
   return list.length > 0 && list.every((entry) => entry && entry.visible === false)
 }
 
-function isUnderTourNoir(obj: THREE.Object3D): boolean {
+export function isUnderTourNoir(obj: THREE.Object3D): boolean {
   for (let at: THREE.Object3D | null = obj; at; at = at.parent) {
     if (at.userData?.__tourNoir || at.userData?.__tourNoirEdge) return true
   }
   return false
 }
 
-function isSiteEnvironmentObject(
+export function isSiteEnvironmentObject(
   obj: THREE.Object3D,
   liveOwners: Map<THREE.Object3D, NodeOwner>,
 ): boolean {
@@ -658,7 +692,7 @@ function isSiteEnvironmentObject(
   return false
 }
 
-function classifyMesh(
+export function classifyMesh(
   mesh: THREE.Mesh,
   liveOwners: Map<THREE.Object3D, NodeOwner>,
 ): { role: NoirRole; levelId: string | null } | null {
@@ -734,7 +768,7 @@ function classifyMesh(
 }
 
 /** Whether a mesh belongs to the scene graph, and to a node Home Assistant keeps in colour. */
-function ownership(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>, keep: ReadonlySet<string>): 'graph' | 'kept' | 'outside' {
+export function ownership(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>, keep: ReadonlySet<string>): 'graph' | 'kept' | 'outside' {
   let graph = false
   for (let at: THREE.Object3D | null = mesh; at; at = at.parent) {
     const owner = owners.get(at)
@@ -787,8 +821,10 @@ function createKit(palette: Palette) {
   // own dust and light glows do), so the screen-space ink doesn't draw around them.
   for (const material of [outline, halo]) material.mrtNode = mrt({ output, diffuseColor: vec4(0), normal: vec4(0) })
   for (const material of [ground, backdrop, none, outline, halo, section]) material.userData.__tourNoir = true
+  const cutCache = createCutCache()
+  const fadeTwins = new Map<THREE.Material, THREE.Material>()
   return {
-    ground, backdrop, none, outline, halo, section, cutY, fade,
+    ground, backdrop, none, outline, halo, section, cutY, fade, cutCache, fadeTwins,
     paint(next: Palette) {
       ground.color.set(next.ground)
       groundEdge.value.set(next.ground)
@@ -798,13 +834,16 @@ function createKit(palette: Palette) {
       fade.strength.value = next.fade
     },
     dispose() {
+      cutCache.dispose()
+      for (const twin of fadeTwins.values()) twin.dispose()
+      fadeTwins.clear()
       for (const material of [ground, backdrop, none, outline, halo, section]) material.dispose()
     },
   }
 }
 
 /** three's drawing pipeline, as far as this touches it: which objects a render skips. */
-type CullingPipeline = { isCulled?: (object: THREE.Object3D, camera: THREE.Camera) => boolean }
+export type CullingPipeline = { isCulled?: (object: THREE.Object3D, camera: THREE.Camera) => boolean }
 
 /** Whether a role wears the wireframe's surface: what the plan leaves out (nothing). Walls keep their own materials. */
 function pinned(role: NoirRole): boolean {
@@ -838,7 +877,7 @@ function unpinMaterial(mesh: THREE.Mesh, saved: MeshStash) {
 }
 
 /** Whether any node a mesh belongs to, near or far, is of one of `kinds`: a mirror on a wall is. */
-function hostedBy(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>, kinds: ReadonlySet<string>): boolean {
+export function hostedBy(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>, kinds: ReadonlySet<string>): boolean {
   for (let at: THREE.Object3D | null = mesh; at; at = at.parent) {
     const owner = owners.get(at)
     if (owner && kinds.has(owner.kind)) return true
@@ -847,10 +886,33 @@ function hostedBy(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>, 
 }
 
 /** The kind of the Pascal node a mesh belongs to: its nearest owner in the graph. */
-function ownerKind(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>): string | null {
+export function ownerKind(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>): string | null {
   for (let at: THREE.Object3D | null = mesh; at; at = at.parent) {
     const owner = owners.get(at)
     if (owner) return owner.kind
+  }
+  return null
+}
+
+/** The owning wall, fence or column node id (`CUT_SOLIDS`) for a mesh, via its Three.js or graph ancestors. */
+export function hostSolidId(
+  mesh: THREE.Object3D,
+  owners: Map<THREE.Object3D, NodeOwner>,
+  nodes: Record<string, NodeLike | undefined>,
+): string | null {
+  let nearestId: string | null = null
+  for (let at: THREE.Object3D | null = mesh; at; at = at.parent) {
+    const owner = owners.get(at)
+    if (!owner) continue
+    if (!nearestId) nearestId = owner.id
+    if (CUT_SOLIDS.has(owner.kind)) return owner.id
+  }
+  let id = nearestId
+  for (let guard = 0; id && guard < 16; guard++) {
+    const node = nodes[id]
+    if (!node) break
+    if (node.type && CUT_SOLIDS.has(node.type)) return id
+    id = node.parentId ?? null
   }
   return null
 }
@@ -859,13 +921,13 @@ function ownerKind(mesh: THREE.Object3D, owners: Map<THREE.Object3D, NodeOwner>)
 const OUTLINE_CORE_WIDTH = 0.035
 const OUTLINE_LIFT = 0.01
 /** How bright the core is (over 1: it reads as light, as the hover outline does). */
-const OUTLINE_CORE_STRENGTH = 2.2
+export const OUTLINE_CORE_STRENGTH = 2.2
 /** The wall of light rising from the outline, like a spawn zone: its height (m), its strength at the floor, how fast it fades going up. */
 const CURTAIN_HEIGHT = 1.1
-const CURTAIN_STRENGTH = 0.55
-const CURTAIN_FALLOFF = 1.8
+export const CURTAIN_STRENGTH = 0.55
+export const CURTAIN_FALLOFF = 1.8
 /** How far from the level's height a floor's surface may be and still be the room's (m): a slab's thickness. */
-const FLOOR_SLACK = 0.6
+export const FLOOR_SLACK = 0.6
 
 const _floorBox = new THREE.Box3()
 /**
@@ -954,14 +1016,151 @@ function outlineCurtain(room: DevelopRoom, y: number, height: number): THREE.Buf
   return geometry
 }
 
+const WALL_GLOW_CLEARANCE = 0.025
+const DEFAULT_WALL_THICKNESS = 0.15
+const WALL_MATCH_DIST = 0.35
+const _insetPt = new THREE.Vector3()
+const _insetIdentity = new THREE.Matrix4()
+
+type WallSpan = { ax: number; az: number; bx: number; bz: number; thickness: number }
+
+/** Collects world-space wall spans on `room`'s storey so walled perimeter edges can be inset past each wall's inner face. */
+function roomWallSpans(room: DevelopRoom, source: ViewerSource): WallSpan[] {
+  const nodes = source.nodes as unknown as Record<string, {
+    type?: string
+    parentId?: string | null
+    start?: [number, number]
+    end?: [number, number]
+    path?: [number, number][]
+    thickness?: number
+  } | undefined>
+  const level = room.levelId ? source.objectFor(room.levelId) : undefined
+  level?.updateWorldMatrix(true, false)
+  const matrix = level?.matrixWorld ?? _insetIdentity
+  const toWorld = (x: number, z: number): [number, number] => {
+    _insetPt.set(x, 0, z).applyMatrix4(matrix)
+    return [_insetPt.x, _insetPt.z]
+  }
+  const spans: WallSpan[] = []
+  for (const node of Object.values(nodes)) {
+    if (!node || node.type !== 'wall') continue
+    if (room.levelId != null && node.parentId !== room.levelId) continue
+    const thickness = typeof node.thickness === 'number' && node.thickness > 0 ? node.thickness : DEFAULT_WALL_THICKNESS
+    if (Array.isArray(node.path) && node.path.length >= 2) {
+      for (let i = 0; i + 1 < node.path.length; i++) {
+        const [ax, az] = toWorld(node.path[i]![0], node.path[i]![1])
+        const [bx, bz] = toWorld(node.path[i + 1]![0], node.path[i + 1]![1])
+        if (Math.hypot(bx - ax, bz - az) > 0.05) spans.push({ ax, az, bx, bz, thickness })
+      }
+    } else if (Array.isArray(node.start) && Array.isArray(node.end)) {
+      const [ax, az] = toWorld(node.start[0], node.start[1])
+      const [bx, bz] = toWorld(node.end[0], node.end[1])
+      if (Math.hypot(bx - ax, bz - az) > 0.05) spans.push({ ax, az, bx, bz, thickness })
+    }
+  }
+  return spans
+}
+
+/** Distance from point (px, pz) to segment (ax, az)-(bx, bz). */
+function distPointToSeg(px: number, pz: number, ax: number, az: number, bx: number, bz: number): number {
+  const dx = bx - ax
+  const dz = bz - az
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / Math.max(dx * dx + dz * dz, 1e-9)))
+  return Math.hypot(px - (ax + dx * t), pz - (az + dz * t))
+}
+
+/**
+ * Insets each walled edge of `room.outline` slightly into the room interior (past half the wall's
+ * thickness + `WALL_GLOW_CLEARANCE`) so the rising vertical glow and floor core sit in front of
+ * solid far walls instead of being buried inside the wall plane. Open room edges (no wall) stay put.
+ */
+function insetRoomOutline(room: DevelopRoom, source?: ViewerSource): [number, number][] {
+  const pts = room.outline
+  const n = pts.length
+  if (n < 3) return pts
+  // Signed area in XZ decides which perpendicular points strictly inside the room (handles L-shapes too).
+  let area2 = 0
+  for (let i = 0; i < n; i++) {
+    const [ax, az] = pts[i]!
+    const [bx, bz] = pts[(i + 1) % n]!
+    area2 += ax * bz - bx * az
+  }
+  if (Math.abs(area2) < 1e-6) return pts
+  const inwardSign = area2 > 0 ? 1 : -1
+
+  const walls = source ? roomWallSpans(room, source) : []
+  const edges: { tx: number; tz: number; nx: number; nz: number; inset: number }[] = []
+  for (let i = 0; i < n; i++) {
+    const [ax, az] = pts[i]!
+    const [bx, bz] = pts[(i + 1) % n]!
+    const len = Math.hypot(bx - ax, bz - az)
+    if (len < 1e-6) {
+      edges.push({ tx: 1, tz: 0, nx: 0, nz: 1, inset: 0 })
+      continue
+    }
+    const tx = (bx - ax) / len
+    const tz = (bz - az) / len
+    const nx = (-tz) * inwardSign
+    const nz = tx * inwardSign
+    let maxThickness = 0
+    for (const w of walls) {
+      const wLen = Math.hypot(w.bx - w.ax, w.bz - w.az)
+      const wtx = (w.bx - w.ax) / wLen
+      const wtz = (w.bz - w.az) / wLen
+      // Wall must run roughly parallel to this perimeter edge and sit close along it.
+      if (Math.abs(tx * wtx + tz * wtz) < 0.85) continue
+      const near = [0.25, 0.5, 0.75].some((u) => distPointToSeg(ax + (bx - ax) * u, az + (bz - az) * u, w.ax, w.az, w.bx, w.bz) <= WALL_MATCH_DIST)
+      if (near && w.thickness > maxThickness) maxThickness = w.thickness
+    }
+    const inset = maxThickness > 0 ? Math.min(0.18, maxThickness / 2 + WALL_GLOW_CLEARANCE) : 0
+    edges.push({ tx, tz, nx, nz, inset })
+  }
+
+  // Intersect each adjacent pair of offset lines to form clean mitered corners.
+  const out: [number, number][] = []
+  for (let i = 0; i < n; i++) {
+    const prev = edges[(i - 1 + n) % n]!
+    const curr = edges[i]!
+    const [px, pz] = pts[i]!
+    const p1x = px + prev.nx * prev.inset
+    const p1z = pz + prev.nz * prev.inset
+    const p2x = px + curr.nx * curr.inset
+    const p2z = pz + curr.nz * curr.inset
+    const det = prev.tx * curr.tz - prev.tz * curr.tx
+    if (Math.abs(det) < 0.15) {
+      const d = Math.max(prev.inset, curr.inset)
+      out.push([px + curr.nx * d, pz + curr.nz * d])
+      continue
+    }
+    const s = ((p2x - p1x) * curr.tz - (p2z - p1z) * curr.tx) / det
+    let ix = p1x + prev.tx * s
+    let iz = p1z + prev.tz * s
+    // Clamp miter spike on very sharp corners.
+    const maxShift = Math.max(prev.inset, curr.inset) * 2.5
+    const shift = Math.hypot(ix - px, iz - pz)
+    if (maxShift > 0 && shift > maxShift) {
+      ix = px + ((ix - px) / shift) * maxShift
+      iz = pz + ((iz - pz) / shift) * maxShift
+    }
+    out.push([ix, iz])
+  }
+  return out
+}
+
 /** The picked room on its floor: a wall of light rising from its outline, fading up, and the bright core at its foot. Two draws. */
-function outlineMesh(room: DevelopRoom, floorY: number, materials: { outline: THREE.Material; halo: THREE.Material }): THREE.Group {
+export function outlineMesh(
+  room: DevelopRoom,
+  floorY: number,
+  materials: { outline: THREE.Material; halo: THREE.Material },
+  source?: ViewerSource,
+): THREE.Group {
   const group = new THREE.Group()
   group.userData = { __tourNoir: true }
   const y = floorY + OUTLINE_LIFT
+  const insetRoom: DevelopRoom = { ...room, outline: insetRoomOutline(room, source) }
   const parts: [THREE.BufferGeometry, THREE.Material, number][] = [
-    [outlineCurtain(room, y, CURTAIN_HEIGHT), materials.halo, 1],
-    [outlineBand(room, y, OUTLINE_CORE_WIDTH, true), materials.outline, 2],
+    [outlineCurtain(insetRoom, y, CURTAIN_HEIGHT), materials.halo, 1],
+    [outlineBand(insetRoom, y, OUTLINE_CORE_WIDTH, true), materials.outline, 2],
   ]
   for (const [geometry, material, order] of parts) {
     const mesh = new THREE.Mesh(geometry, material)
@@ -1015,7 +1214,7 @@ function useScreenBackdrop(material: THREE.Material) {
   })
 }
 
-export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = null }: {
+export function HomeNoir({ source, keep, hide, room = null, ready = true, sky = 'fair', sun = null }: {
   source: ViewerSource
   /** Where the sun is (Home Assistant's `sun.sun`): the key light and its shadows come from there. */
   sun?: SunPlace | null
@@ -1024,8 +1223,9 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
   keep: ReadonlySet<string>
   hide?: ReadonlySet<string>
   room?: string | null
+  ready?: boolean
 }) {
-  const { scene, invalidate, gl } = useThree()
+  const { scene, camera, invalidate, gl } = useThree()
   const dark = useDarkTheme()
   const palette = PALETTES[dark ? 'noir' : 'paper']
   const liveSource = useRef(source)
@@ -1050,9 +1250,8 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
   useEffect(() => useSunVignette.setState({ strength: appearance.vignette }), [appearance])
   useLayoutEffect(() => {
     const before = useViewer.getState()
-    const saved = { edges: before.edges, shadows: before.shadows, textures: before.textures }
-    // Textures on: with a saved "textures off" preference Pascal paints every model in plain clay,
-    // and what Home Assistant drives would lose its own colours.
+    const saved = { edges: before.edges, shadows: before.shadows }
+    // `textures` stays on across both lighting modes (owned by `HomeStage`, restored on pagehide).
     const apply = () => useViewer.setState({ edges: 'soft', shadows: true, textures: true, sceneAppearance: appearance as never })
     apply()
     // Anything that resolves the look again (a theme pick, a project preference) would bring the
@@ -1060,15 +1259,11 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
     const unsubscribe = useViewer.subscribe((state) => {
       if (state.sceneAppearance !== (appearance as never) || !state.textures) apply()
     })
-    // `textures` is a saved preference: the visitor's own goes back before the page closes
-    const leave = () => useViewer.setState({ textures: saved.textures })
-    window.addEventListener('pagehide', leave)
     window.addEventListener('pageshow', apply)
     return () => {
       unsubscribe()
-      window.removeEventListener('pagehide', leave)
       window.removeEventListener('pageshow', apply)
-      useViewer.setState({ edges: saved.edges, shadows: saved.shadows, textures: saved.textures })
+      useViewer.setState({ edges: saved.edges, shadows: saved.shadows })
       useViewer.getState().showSceneTheme(useViewer.getState().previewSceneTheme)
     }
   }, [appearance])
@@ -1079,14 +1274,17 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
   }, [kit, palette, invalidate])
 
   /**
-   * The room cut: while a room is picked, every wall of its storey (and what is set in them) is
-   * drawn only up to `CUT_HEIGHT` above the room's floor, and one flat lid covers the cut walls'
-   * open tops in the section tone. `cutting` is the storey cut, `cut` each cut mesh with its own
-   * material, `lid` the lid and the wall shapes it was sliced from.
+   * The room cut: while a room is picked, walls standing between the camera and the room (the
+   * room's outward-facing perimeter walls plus obstructing walls of other rooms in front of it) are
+   * drawn only up to `CUT_HEIGHT` above the room's floor, while the room's back/interior walls stay
+   * full-height and solid. One flat lid covers the cut walls' open tops.
    */
-  const cutting = useRef<{ levelId: string | null; outline: [number, number][] } | null>(null)
+  const cutting = useRef<{ plan: RoomCutPlan; wallIds: string[] } | null>(null)
   const cut = useRef(new Map<THREE.Mesh, THREE.Material | THREE.Material[]>())
   const lid = useRef<{ mesh: THREE.Mesh | null; signature: string }>({ mesh: null, signature: '' })
+  const unbatcher = useMemo(() => createWallUnbatcher(WALL_BATCH), [])
+  const lastCam = useRef({ pos: new THREE.Vector3(NaN, NaN, NaN), dir: new THREE.Vector3() })
+  const camDir = useMemo(() => new THREE.Vector3(), [])
 
   /** Gives a mesh its own material back. */
   const uncut = (mesh: THREE.Mesh) => {
@@ -1096,31 +1294,47 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
     cut.current.delete(mesh)
   }
 
-  /** Cuts what the picked room's storey should show cut, and nothing else; keeps up with Pascal's own reassignments. */
+  /** Cuts only the walls currently in `cutting.plan.cutIds` (and unlinked openings/items hosted on them). */
   const applyCut = () => {
-    const storey = cutting.current
+    const active = cutting.current
+    if (active && unbatcher.unbatch(scene, active.plan.levelId, active.wallIds)) {
+      scan()
+    }
+    const storey = active?.plan ?? null
     const { meshes } = stash.current
+    let changed = false
     for (const [mesh, saved] of meshes) {
-      const wanted = storey != null && mesh.parent != null
+      const solidCut = storey != null && saved.solidId != null && storey.cutIds.has(saved.solidId)
+      const wanted = solidCut && mesh.parent != null
         && (storey.levelId == null || saved.levelId === storey.levelId)
-        && ((saved.kind != null && CUT_SOLIDS.has(saved.kind)) || mesh.name === WALL_BATCH
-          || ((saved.onWall || (saved.kind != null && CUT_KINDS.has(saved.kind))) && !ownedByRoom(mesh, saved.kind, storey.outline)))
+        && ((saved.kind != null && CUT_SOLIDS.has(saved.kind))
+          || saved.onWall || (saved.kind != null && CUT_KINDS.has(saved.kind)))
       const known = cut.current.has(mesh)
       if (!wanted) {
-        if (known) uncut(mesh)
+        if (known) {
+          uncut(mesh)
+          changed = true
+        }
         continue
       }
       // Pascal gave it a material of its own since: that one is cut now.
       if (known && isTourMaterial(mesh.material)) continue
       const own = mesh.material
-      mesh.material = cutMaterials(own, kit.cutY)
+      mesh.material = cutMaterials(own, kit.cutY, kit.cutCache)
       cut.current.set(mesh, own)
+      changed = true
     }
-    for (const mesh of [...cut.current.keys()]) if (!meshes.has(mesh)) uncut(mesh)
+    for (const mesh of [...cut.current.keys()]) {
+      if (!meshes.has(mesh)) {
+        uncut(mesh)
+        changed = true
+      }
+    }
     fitLid()
+    if (changed) invalidate()
   }
 
-  /** The lid over the cut walls, sliced again only when a wall's shape or the cut height changed. */
+  /** The lid over the cut walls, sliced again only when the cut wall set or cut height changed. */
   const fitLid = () => {
     const state = lid.current
     const walls: THREE.Mesh[] = []
@@ -1130,7 +1344,7 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
         if (mesh.parent && (kind === 'wall' || kind === 'fence') && !(mesh as THREE.InstancedMesh).isInstancedMesh) walls.push(mesh)
       }
     }
-    const signature = walls.length ? `${kit.cutY.value}|${walls.map((m) => m.geometry.uuid).join(',')}` : ''
+    const signature = walls.length ? `${kit.cutY.value}|${walls.map((m) => m.geometry.uuid).sort().join(',')}` : ''
     if (signature === state.signature) return
     state.signature = signature
     state.mesh?.removeFromParent()
@@ -1222,6 +1436,7 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
         kind: kind ?? ownerKind(mesh, owners),
         levelId: 'levelId' in classified ? classified.levelId : null,
         onWall: hostedBy(mesh, owners, CUT_KINDS),
+        solidId: hostSolidId(mesh, owners, nodes),
       }
       meshes.set(mesh, saved)
       if (pinned(role)) pinMaterial(mesh, kit.none, saved)
@@ -1240,7 +1455,7 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
    */
   const fadeMesh = (mesh: THREE.Mesh, saved: MeshStash) => {
     const before = mesh.material
-    const next = fadeMaterials(before, kit.fade, true)
+    const next = fadeMaterials(before, kit.fade, kit.fadeTwins)
     const swapped = Array.isArray(before) && Array.isArray(next) ? next.some((m, i) => m !== before[i]) : next !== before
     if (swapped) {
       saved.fadeFrom = before
@@ -1256,7 +1471,7 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
     const known = keptFaded.current.get(mesh)
     if (known && mesh.material === known.worn) return
     const before = mesh.material
-    const next = fadeMaterials(before, kit.fade, true)
+    const next = fadeMaterials(before, kit.fade, kit.fadeTwins)
     const swapped = Array.isArray(before) && Array.isArray(next) ? next.some((m, i) => m !== before[i]) : next !== before
     if (!swapped) return
     mesh.material = next
@@ -1277,8 +1492,13 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
     const state = stash.current
     scan()
     return () => {
+      lid.current.mesh?.removeFromParent()
+      lid.current.mesh?.geometry.dispose()
+      lid.current.mesh = null
+      lid.current.signature = ''
       for (const [mesh, saved] of state.meshes) restore(mesh, saved)
       state.meshes.clear()
+      unbatcher.restore()
       for (const [obj, visible] of state.hidden) obj.visible = visible
       state.hidden.clear()
       for (const [mesh, { from, worn }] of keptFaded.current) if (mesh.material === worn) mesh.material = from
@@ -1360,33 +1580,52 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
     invalidate()
   })
 
+  // Once a fresh `<Viewer>` mount settles, restyle everything built during startup immediately.
+  useEffect(() => {
+    if (!ready) return
+    scan()
+    invalidate()
+    // biome-ignore lint/correctness/useExhaustiveDependencies: run once when viewer becomes ready
+  }, [ready])
+
   // The room picked: an outline on its floor. The home stays as it is, in colour.
+  // Runs immediately on mount (and refreshes once `ready` settles after a `<Viewer>` remount so
+  // `floorTop` and wall cuts pick up every rebuilt mesh without waiting for all items).
   useEffect(() => {
     const picked = room ? roomOf(liveSource.current, room) : null
     if (!picked) return
+    scan()
     const floorY = floorTop(picked, stash.current.meshes)
-    const outline = outlineMesh(picked, floorY, kit)
+    const outline = outlineMesh(picked, floorY, kit, liveSource.current)
     scene.add(outline)
-    // Every wall of the room's storey cut open, as minimal opens a room, but all round.
-    cutting.current = { levelId: picked.levelId, outline: picked.outline }
+    // Only cut walls standing between the camera and the picked room; keep its interior walls full-height.
+    const plan = buildRoomCutPlan(liveSource.current, picked, floorY)
+    evaluateRoomCut(plan, camera.position)
+    lastCam.current.pos.copy(camera.position)
+    camera.getWorldDirection(lastCam.current.dir)
+    const storeyWallIds = storeyWalls(liveSource.current, picked.levelId)
+    cutting.current = { plan, wallIds: storeyWallIds }
     kit.cutY.value = floorY + CUT_HEIGHT
+    // Reveal walls hidden inside Pascal's `wall-batch` mesh and unbatch wall-hosted openings so
+    // every wall on the storey can stay full-height or be cut individually.
+    unbatcher.unbatch(scene, picked.levelId, storeyWallIds)
+    scan()
+    const overrides = useLiveNodeOverrides.getState()
+    const walls = storeyWallIds.filter((id) => overrides.get(id) === undefined)
+    overrides.setMany(walls.map((id) => [id, {}] as const))
     applyCut()
     // the rest of the plan fades: uniforms only, no shader is built
     kit.fade.room(picked, floorY)
     fadeTarget.current = 1
-    // Pascal draws doors, windows and what hangs on walls from shared batches, in their own
-    // materials. An empty live override on their walls (what a drag puts there; it changes nothing)
-    // takes them out, so each draws itself, cut; when it goes they join their batches again, whole.
-    const overrides = useLiveNodeOverrides.getState()
-    const walls = storeyWalls(liveSource.current, picked.levelId).filter((id) => overrides.get(id) === undefined)
-    overrides.setMany(walls.map((id) => [id, {}] as const))
     stash.current.burst = CUT_BURST_FRAMES
     invalidate()
     return () => {
       fadeTarget.current = 0
       cutting.current = null
+      lastCam.current.pos.set(NaN, NaN, NaN)
       kit.cutY.value = NO_CUT
       applyCut()
+      unbatcher.restore()
       const live = useLiveNodeOverrides.getState()
       // only ours: still empty (a drag since would have put its own values there)
       for (const id of walls) {
@@ -1398,15 +1637,28 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
       for (const child of outline.children) (child as THREE.Mesh).geometry.dispose()
       invalidate()
     }
-  }, [room, scene, kit, invalidate])
+    // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on picked room and viewer readiness
+  }, [room, ready, scene, kit, invalidate])
 
-  useFrame((_, delta) => {
+  useFrame(({ camera: activeCam }, delta) => {
     const state = stash.current
     for (const obj of state.hidden.keys()) obj.visible = false
     // Pascal attaches its culler again when batches are rebuilt: keep it off.
     if (pipeline && culling.current && pipeline.isCulled !== culling.current.own) {
       culling.current.before = pipeline.isCulled
       pipeline.isCulled = culling.current.own
+    }
+    // Re-evaluate which walls stand in the way only when the camera moves or turns past a small threshold.
+    if (cutting.current) {
+      activeCam.getWorldDirection(camDir)
+      const camMoved = !Number.isFinite(lastCam.current.pos.x)
+        || activeCam.position.distanceToSquared(lastCam.current.pos) > 0.01
+        || camDir.dot(lastCam.current.dir) < 0.9994
+      if (camMoved) {
+        lastCam.current.pos.copy(activeCam.position)
+        lastCam.current.dir.copy(camDir)
+        if (evaluateRoomCut(cutting.current.plan, activeCam.position)) applyCut()
+      }
     }
     state.elapsed += delta
     // With the storey cut, whatever Pascal rebuilds (a window coming to rest, then the wall it sits
@@ -1467,4 +1719,4 @@ export function HomeNoir({ source, keep, hide, room = null, sky = 'fair', sun = 
 }
 
 /** Between Pascal's frame callbacks (0) and its draw (1, `post-processing`). */
-const LATE_PRIORITY = 0.5
+export const LATE_PRIORITY = 0.5

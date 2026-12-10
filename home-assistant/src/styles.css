@@ -551,6 +551,15 @@ html:has(.splash-frame:not(.splash-out)) [data-label-avoid] { visibility: hidden
 .rooms-sheet-in { animation: rooms-sheet-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
 .rooms-no-scrollbar::-webkit-scrollbar { display: none; }
 .rooms-no-scrollbar { scrollbar-width: none; }
+/* Brief shake when an optimistic Home Assistant toggle fails or times out. */
+@keyframes ha-switch-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-3px); }
+  40% { transform: translateX(3px); }
+  60% { transform: translateX(-2px); }
+  80% { transform: translateX(2px); }
+}
+.ha-switch-shake { animation: ha-switch-shake 340ms ease-in-out; }
 @media (prefers-reduced-motion: reduce) {
-  .rooms-scrim-in, .rooms-window-in, .rooms-card-in, .rooms-sheet-in { animation: none; }
+  .rooms-scrim-in, .rooms-window-in, .rooms-card-in, .rooms-sheet-in, .ha-switch-shake { animation: none; }
 }

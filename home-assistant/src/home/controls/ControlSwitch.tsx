@@ -10,8 +10,9 @@ import {
   type ReactNode,
   useRef,
 } from 'react'
-import { domainOf, type HassEntity } from '../entities'
+import { type HassEntity } from '../entities'
 import type { EntityFormatters } from '../hass/names'
+import { triggerEntityPower, useOptimisticToggle } from '../optimisticToggle'
 import { ControlButton } from './ControlButton'
 import { MdiIcon } from './MdiIcon'
 import { HA_COLORS, type ServiceCallFn, stateColorCss, UNAVAILABLE, UNKNOWN } from './stateColors'
@@ -21,6 +22,10 @@ const SWIPE_THRESHOLD_PX = 16
 export type ControlSwitchProps = {
   checked: boolean
   disabled?: boolean
+  pending?: boolean
+  pendingLabel?: string | null
+  failed?: boolean
+  error?: string | null
   vertical?: boolean
   reversed?: boolean
   pathOn?: string
@@ -41,6 +46,10 @@ export type ControlSwitchProps = {
 export function ControlSwitch({
   checked,
   disabled = false,
+  pending = false,
+  pendingLabel = null,
+  failed = false,
+  error = null,
   vertical = false,
   reversed = false,
   pathOn,
@@ -157,8 +166,10 @@ export function ControlSwitch({
     <div
       role="switch"
       aria-checked={checked}
+      aria-busy={pending || undefined}
       aria-label={label}
       aria-disabled={disabled || undefined}
+      title={failed ? (error ?? 'Failed to update') : pending ? (pendingLabel ?? (checked ? 'Turning on…' : 'Turning off…')) : undefined}
       tabIndex={disabled ? undefined : 0}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
@@ -166,12 +177,12 @@ export function ControlSwitch({
       onKeyDown={handleKeyDown}
       className={`group relative box-border flex touch-none select-none outline-none transition-shadow duration-180 ease-in-out focus-visible:ring-2 ${
         disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
-      } ${vertical ? 'h-[240px] w-[130px]' : 'h-10 w-full'} ${className}`}
+      } ${failed ? 'ha-switch-shake ring-2 ring-red-500/75' : ''} ${vertical ? 'h-[240px] w-[130px]' : 'h-10 w-full'} ${className}`}
       style={{
         borderRadius,
         padding,
         flexDirection,
-        ...(disabled ? {} : { ['--tw-ring-color' as string]: activeColor }),
+        ...(disabled ? {} : { ['--tw-ring-color' as string]: failed ? '#ef4444' : activeColor }),
         ...style,
       }}
     >
@@ -180,11 +191,13 @@ export function ControlSwitch({
         className={`pointer-events-none absolute inset-0 rounded-[inherit] opacity-20 transition-[background-color,opacity] duration-180 ease-in-out ${
           disabled ? '' : 'group-hover:opacity-35 group-focus-visible:opacity-35'
         }`}
-        style={{ backgroundColor: activeColor }}
+        style={{ backgroundColor: failed ? '#ef4444' : activeColor }}
       />
       <div
         aria-hidden="true"
-        className="relative flex items-center justify-center text-white transition-[transform,background-color] duration-180 ease-in-out"
+        className={`relative flex items-center justify-center text-white transition-[transform,background-color,opacity] duration-180 ease-in-out ${
+          pending ? 'opacity-80 animate-pulse' : ''
+        }`}
         style={{
           width: vertical ? '100%' : '50%',
           height: vertical ? '50%' : '100%',
@@ -193,7 +206,12 @@ export function ControlSwitch({
           transform: thumbTransform,
         }}
       >
-        {checked
+        {pending ? (
+          <span
+            aria-hidden="true"
+            className="size-5 animate-spin rounded-full border-2 border-white/35 border-t-white"
+          />
+        ) : checked
           ? pathOn
             ? <MdiIcon path={pathOn} size={iconSize} />
             : iconOn
@@ -222,14 +240,13 @@ export function StateControlToggle({
 }: StateControlToggleProps) {
   const onColor = stateColorCss(entity, 'on')
   const offColor = stateColorCss(entity, 'off')
-  const isOn = entity.state === 'on'
-  const isOff = entity.state === 'off'
+  const optimistic = useOptimisticToggle(entity.entity_id, entity.state === 'on')
+  const isOn = optimistic.on
+  const isOff = !optimistic.on
   const unavailable = entity.state === UNAVAILABLE
 
   const callToggle = (turnOn: boolean) => {
-    const stateDomain = domainOf(entity.entity_id)
-    const serviceDomain = stateDomain === 'group' ? 'homeassistant' : stateDomain
-    void call(serviceDomain, turnOn ? 'turn_on' : 'turn_off', { entity_id: entity.entity_id })
+    triggerEntityPower(call, entity, turnOn)
   }
 
   if (entity.attributes.assumed_state || entity.state === UNKNOWN) {
@@ -268,6 +285,10 @@ export function StateControlToggle({
       vertical
       reversed
       checked={isOn}
+      pending={optimistic.pending}
+      pendingLabel={optimistic.pendingLabel}
+      failed={optimistic.failed}
+      error={optimistic.error}
       disabled={unavailable}
       pathOn={iconPathOn || mdiFlash}
       pathOff={iconPathOff || mdiFlashOff}

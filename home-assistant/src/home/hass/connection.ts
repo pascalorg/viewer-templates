@@ -17,8 +17,11 @@ import { type HassCallback, isSignInMessage, POPUP_FLAG, SIGNIN_MESSAGE, takeHas
 
 /* The viewer's connection to the visitor's own Home Assistant: its sign-in (Home Assistant's own
    login page, which hands back a key), the live states of every entity, and the area each one is
-   in. The key stays in this tab's sessionStorage, as the Pascal credentials do; the address is
-   remembered (it is not a secret) so the next visit only asks to sign in again. */
+   in. The address and the key are both remembered in this browser (localStorage), so a visitor
+   signs in once and stays connected across tabs, restarts and days: the key is Home Assistant's
+   refresh token, which lasts until it is revoked (Disconnect here, or the user's profile page in
+   Home Assistant) or goes unused for a long time. Nothing leaves the browser but the calls to Home
+   Assistant itself. */
 
 const URL_KEY = 'pascal-ha-url'
 const TOKENS_KEY = 'pascal-ha-auth'
@@ -120,12 +123,18 @@ export function normalizeAddress(address: string): string {
 }
 
 const saveTokens = (data: AuthData | null) => {
-  if (data) sessionStorage.setItem(TOKENS_KEY, JSON.stringify(data))
-  else sessionStorage.removeItem(TOKENS_KEY)
+  if (data) localStorage.setItem(TOKENS_KEY, JSON.stringify(data))
+  else localStorage.removeItem(TOKENS_KEY)
+  // a key kept per tab by earlier versions goes with it
+  sessionStorage.removeItem(TOKENS_KEY)
 }
+/** The key kept for the remembered address; one for another address (a sign-in elsewhere since) is no use. */
 const loadTokens = (): AuthData | null => {
   try {
-    return JSON.parse(sessionStorage.getItem(TOKENS_KEY) ?? 'null') as AuthData | null
+    const raw = localStorage.getItem(TOKENS_KEY) ?? sessionStorage.getItem(TOKENS_KEY)
+    const data = JSON.parse(raw ?? 'null') as AuthData | null
+    if (!data?.refresh_token || data.hassUrl !== localStorage.getItem(URL_KEY)) return null
+    return data
   } catch {
     return null
   }
@@ -560,6 +569,9 @@ export const useHass = create<HassState>((set, get) => {
       unsubscribe?.()
       unsubscribe = null
       get().connection?.close()
+      // the key is long-lived now, so Disconnect also asks Home Assistant to forget it
+      const saved = loadTokens()
+      if (saved) void new Auth(saved).revoke().catch(() => {})
       saveTokens(null)
       resuming = null
       set({

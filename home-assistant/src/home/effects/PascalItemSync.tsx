@@ -53,8 +53,12 @@ function valuesFor(interactive: Interactive | undefined, e: HassEntity): (Value 
 }
 
 export function PascalItemSync({ nodeId, entity }: { nodeId: string; entity: HassEntity }) {
-  const interactive = useScene((s) => (s.nodes[nodeId as AnyNodeId] as { asset?: { interactive?: Interactive } } | undefined)?.asset?.interactive)
+  const node = useScene((s) => s.nodes[nodeId as AnyNodeId] as { type?: string; asset?: { interactive?: Interactive } } | undefined)
+  const interactive = node?.asset?.interactive
+  const isProceduralLight = node?.type === 'procedural-item' && domainOf(entity.entity_id) === 'light'
   const want = useMemo(() => valuesFor(interactive, entity), [interactive, entity])
+  const on = running(entity)
+
   useEffect(() => {
     if (!interactive?.controls?.length) return
     const id = nodeId as AnyNodeId
@@ -67,8 +71,40 @@ export function PascalItemSync({ nodeId, entity }: { nodeId: string; entity: Has
       })
     }
     apply()
-    // Pascal sets them again on its own (the theme turns every lamp on or off): back to the device
+    // Pascal sets them again on its own (the theme or daylight turns every lamp on or off): back to the device
     return useInteractive.subscribe(apply)
   }, [nodeId, interactive, want])
+
+  useEffect(() => {
+    if (!isProceduralLight) return
+    const id = nodeId as AnyNodeId
+    const apply = () => {
+      if (useInteractive.getState().procedural[id]?.lightsOn !== on) {
+        useInteractive.getState().setProceduralLights(id, on)
+      }
+    }
+    apply()
+    return useInteractive.subscribe(apply)
+  }, [nodeId, isProceduralLight, on])
+
+  // when a link goes away (unlinked or disconnected), hand a lamp back to Pascal's own lamp default
+  useEffect(() => {
+    const id = nodeId as AnyNodeId
+    return () => {
+      const store = useInteractive.getState()
+      const indices = store.lampItems[id]
+      if (indices?.length) {
+        for (const index of indices) {
+          if (store.items[id]?.controlValues[index] !== store.lampDefault) {
+            store.setControlValue(id, index, store.lampDefault)
+          }
+        }
+      }
+      if (isProceduralLight && store.procedural[id]) {
+        store.setProceduralLights(id, store.lampDefault)
+      }
+    }
+  }, [nodeId, isProceduralLight])
+
   return null
 }

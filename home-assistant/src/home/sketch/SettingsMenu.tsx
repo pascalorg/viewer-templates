@@ -1,11 +1,12 @@
-import { Moon, Settings, Sparkles, Square, Sun, Volume2, VolumeX } from 'lucide-react'
+import { Moon, Settings, Sparkles, Square, Sun, Volume2, VolumeX, Zap } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { type RenderQualityChoice, useViewer } from '@pascal-app/viewer'
+import { useLightingMode } from '../lighting'
 import { useSoundsOn } from '../sound'
 import { chooseTheme, chooseUiStyle, isDark, type UiStyle, uiStyle } from '../../theme'
 
 /** The theme and the interface's style as they are now, following every change. */
-function useLook() {
+export function useLook() {
   const read = () => ({ dark: isDark(), style: uiStyle() })
   const [look, setLook] = useState(read)
   useEffect(() => {
@@ -22,14 +23,16 @@ function useLook() {
 }
 
 /**
- * A round settings button, and over it the settings panel: the interface's style, solid or glass,
- * and the plan's edge lines, hidden or shown. Light or dark is its own switch (`ThemeSwitch`). The
- * choices are kept in this browser (`theme.ts`).
+ * A round settings button, and over it the settings panel: the interface's style (solid or glass),
+ * lighting (Pascal's own daylight or the lighter fast rig), render quality and interface sounds.
+ * Light or dark is its own switch (`ThemeSwitch`).
  */
 export function SettingsMenu({ className = '' }: { className?: string }) {
   const [open, setOpen] = useState(false)
   const { style } = useLook()
   const [sounds, setSounds] = useSoundsOn()
+  const lighting = useLightingMode((s) => s.mode)
+  const setLighting = useLightingMode((s) => s.setMode)
   // Pascal's own quality tiers, as the immersive viewer offers them: Auto follows the device
   const quality = useViewer((s) => s.renderQuality)
   const qualityChoice = useViewer((s) => s.renderQualityChoice)
@@ -67,6 +70,10 @@ export function SettingsMenu({ className = '' }: { className?: string }) {
           <Choice label="Interface">
             <Option active={style === 'solid'} icon={<Square className="h-3.5 w-3.5" />} label="Solid" onClick={() => pick('solid')} />
             <Option active={style === 'glass'} icon={<Sparkles className="h-3.5 w-3.5" />} label="Glass" onClick={() => pick('glass')} />
+          </Choice>
+          <Choice label="Lighting">
+            <Option active={lighting === 'pascal'} icon={<Sun className="h-3.5 w-3.5" />} label="Pascal" onClick={() => setLighting('pascal')} />
+            <Option active={lighting === 'fast'} icon={<Zap className="h-3.5 w-3.5" />} label="Fast" onClick={() => setLighting('fast')} />
           </Choice>
           <Choice columns={4} detail={qualityChoice === 'auto' ? `Auto (${quality})` : quality} label="Quality">
             {QUALITIES.map((q) => (

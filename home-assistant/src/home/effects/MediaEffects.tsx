@@ -1,10 +1,12 @@
+import { sceneRegistry } from '@pascal-app/core'
 import { useFrame, useThree } from '@react-three/fiber'
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { ALERT, tripped, type HomeDevice } from '../entities'
+import { ALERT, tripped, type Anchor, type HomeDevice } from '../entities'
 import { additiveSprite, approach } from './common'
 import { beamMaterial, ringsMaterial } from './materials'
 import type { FamilyProps } from './SafetyEffects'
+import { measureTvScreen, type MeasuredTvScreen } from './tvScreen'
 import { useHass } from '../hass/connection'
 import { useEntityFormatters } from '../hass/names'
 import { drawTvWeather, type TvWeather } from '../weather/drawTvWeather'
@@ -16,19 +18,92 @@ const setColor = (m: { uniforms: Record<string, { value: unknown }> }, v: string
 
 /* ---------------- TVs and speakers ---------------- */
 
+function sameScreen(a: MeasuredTvScreen | null, b: MeasuredTvScreen): boolean {
+  if (!a) return false
+  return (
+    Math.abs(a.position[0] - b.position[0]) < 0.002 &&
+    Math.abs(a.position[1] - b.position[1]) < 0.002 &&
+    Math.abs(a.position[2] - b.position[2]) < 0.002 &&
+    Math.abs(a.rotationY - b.rotationY) < 0.005 &&
+    Math.abs(a.width - b.width) < 0.002 &&
+    Math.abs(a.height - b.height) < 0.002
+  )
+}
+
+/**
+ * Re-measures a TV model's display surface once its glTF finishes settling in the scene (covering
+ * slow model loads and `<Viewer>` remounts when switching lighting modes). Does nothing per frame
+ * once settled.
+ */
+function useMeasuredTvScreen(nodeId: string | undefined, anchor: Anchor): MeasuredTvScreen | null {
+  const initial = useMemo<MeasuredTvScreen | null>(
+    () => (anchor.screen ? { position: anchor.position, rotationY: anchor.rotationY, ...anchor.screen } : null),
+    [anchor.position, anchor.rotationY, anchor.screen],
+  )
+  const [measured, setMeasured] = useState<MeasuredTvScreen | null>(initial)
+  const lastObj = useRef<THREE.Object3D | null>(null)
+  const settledDone = useRef(false)
+  const lastMatrix = useRef(new Float32Array(16))
+  const measuredRef = useRef<MeasuredTvScreen | null>(initial)
+  measuredRef.current = measured
+
+  useEffect(() => {
+    setMeasured(initial)
+    lastObj.current = null
+    settledDone.current = false
+  }, [nodeId, initial])
+
+  useFrame(() => {
+    if (!nodeId) return
+    const obj = sceneRegistry.nodes.get(nodeId)
+    if (!obj) return
+    // Walk up only the ancestor chain so late-settling parent/slab elevations (e.g. after a Viewer
+    // remount) are reflected in `matrixWorld` before we decide whether to skip re-measuring.
+    obj.updateWorldMatrix(true, false)
+    const elems = obj.matrixWorld.elements
+    let matrixMoved = lastObj.current !== obj
+    if (!matrixMoved) {
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(elems[i]! - lastMatrix.current[i]!) > 1e-4) {
+          matrixMoved = true
+          break
+        }
+      }
+    }
+    if (!matrixMoved && settledDone.current) return
+    const settled = obj.userData?.itemModelSettled === true
+    const next = measureTvScreen(obj, {
+      preferredFacing: [Math.cos(anchor.rotationY), -Math.sin(anchor.rotationY)],
+    })
+    if (next && !sameScreen(measuredRef.current, next)) {
+      measuredRef.current = next
+      setMeasured(next)
+    }
+    lastObj.current = obj
+    lastMatrix.current.set(elems)
+    settledDone.current = settled && next !== null
+  })
+
+  return measured
+}
+
 /** Family "media": a TV's screen shows what is playing (art, title, progress) and casts its colour
     into the room; sound rings pulse off speakers and TVs with the volume while they play. A TV the
     visitor put the weather on shows Home Assistant's weather whenever nothing plays (dimmed when off). */
 export function MediaEffect({ entity, device, entities }: FamilyProps) {
   const tv = entity.attributes.device_class === 'tv'
+  const measured = useMeasuredTvScreen(tv ? device.nodeId : undefined, device.anchor)
   const { size = [0.1, 0.6, 1] } = device.anchor
   const [d, h, w] = size
-  // the screen: the panel's face, inside its bezel; a model taller than a 16:9 panel (a TV on its
-  // stand or feet) has it at the top. Drawn just in front of the model's front.
-  const sw = w * 0.96
-  const sh = Math.min(h * 0.92, (sw * 9) / 16)
-  const sy = sh < h * 0.92 ? h / 2 - sh / 2 - w * 0.02 : 0
-  const sx = Math.max(0.02, d / 2 + 0.005)
+  // When the TV's actual screen geometry has been measured, use its exact size and place the plane
+  // at the group's origin (which is already nudged ~5 mm in front of the glass). Otherwise fall
+  // back to catalog dimensions (e.g. Lab mode).
+  const sw = measured ? measured.width : w * 0.96
+  const sh = measured ? measured.height : Math.min(h * 0.92, (sw * 9) / 16)
+  const sy = measured ? 0 : sh < h * 0.92 ? h / 2 - sh / 2 - w * 0.02 : 0
+  const sx = measured ? 0 : Math.max(0.02, d / 2 + 0.005)
+  const groupPos = measured ? measured.position : device.anchor.position
+  const groupRotY = measured ? measured.rotationY : device.anchor.rotationY
   const gl = useThree((s) => s.gl)
   // the viewer draws on demand: a frame is asked for when the weather changes, and twice a minute for the clock
   const invalidate = useThree((s) => s.invalidate)
@@ -44,6 +119,10 @@ export function MediaEffect({ entity, device, entities }: FamilyProps) {
     t.colorSpace = THREE.SRGBColorSpace
     return { c, t, last: -1 }
   }, [sh, sw])
+  useEffect(() => {
+    sky.current.dirty = true
+    invalidate()
+  }, [screen, invalidate])
   useEffect(() => () => screen.t.dispose(), [screen])
 
   // the weather this TV shows, if the visitor put it on; redrawn when it changes or the minute turns
@@ -127,7 +206,7 @@ export function MediaEffect({ entity, device, entities }: FamilyProps) {
   })
 
   return (
-    <group position={device.anchor.position} rotation-y={device.anchor.rotationY}>
+    <group position={groupPos} rotation-y={groupRotY}>
       {tv && (
         <>
           <mesh position={[sx, sy, 0]} rotation-y={Math.PI / 2}>

@@ -201,11 +201,18 @@ const WET = ['rainy', 'pouring', 'lightning-rainy', 'snowy', 'snowy-rainy', 'hai
 /** The weather entity sets Pascal's sky (clear, fair, cloudy, overcast) and, when it is wet, rain or
     snow falls over the grounds; lightning flashes in a storm. With `fall` off, nothing falls here:
     the sky round the home (`sky/OutdoorSky`) draws the rain and snow instead. */
-export function WeatherEffect({ entity, bounds, fall: falls = true }: { entity: HassEntity; bounds: [number, number, number, number]; fall?: boolean }) {
+export function WeatherEffect({ entity, bounds, fall: falls = true, syncSky = true }: {
+  entity: HassEntity
+  bounds: [number, number, number, number]
+  fall?: boolean
+  /** Write the weather entity's cloud cover into Pascal's viewer store (off when the project viewer's `SkyControl` sync owns it). */
+  syncSky?: boolean
+}) {
   const condition = entity.state
   useEffect(() => {
+    if (!syncSky || !condition || condition === 'unavailable' || condition === 'unknown') return
     useViewer.getState().setWeather(skyFor(condition))
-  }, [condition])
+  }, [syncSky, condition])
   const [x0, z0, x1, z1] = bounds
   const fall = useFlow(900, 0.22)
   const flash = useRef<THREE.AmbientLight>(null)

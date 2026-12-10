@@ -2,6 +2,7 @@ import { useViewer } from '@pascal-app/viewer'
 import type { ViewerSource } from '@pascal-app/viewer/ui'
 import { Html } from '@react-three/drei'
 import { useFrame, useThree } from '@react-three/fiber'
+import { X } from 'lucide-react'
 import { useEffect, useMemo, useRef } from 'react'
 import * as THREE from 'three'
 import { passWheel } from '../passWheel'
@@ -117,15 +118,20 @@ function hide(...elements: (HTMLElement | undefined)[]) {
 /** Where the tags' overlay sits: the canvas's top left corner, whatever the camera does. */
 const TOP_LEFT = (): [number, number] => [0, 0]
 
-type Shown = { room: Room; tag: HTMLButtonElement; at: { x: number; y: number }; w: number; h: number; span: number }
+type Shown = { room: Room; tag: HTMLElement; at: { x: number; y: number }; w: number; h: number; span: number }
 
 /**
  * Inside the viewer's canvas: the tags of the rooms of the floor shown (none with every floor
  * shown, as in minimal: the rooms are under the roof). A tag picks its room as the explore panel's
  * list does, and lights up while it, its dot or the room's row in the panel is pointed at
- * (`useRoomHover`).
+ * (`useRoomHover`). When picked, the tag also carries a small close button to deselect the room.
  */
-export function RoomLabels({ source, roomId, onPick }: { source: ViewerSource; roomId: string | null; onPick: (zoneId: string) => void }) {
+export function RoomLabels({ source, roomId, onPick, onClose }: {
+  source: ViewerSource
+  roomId: string | null
+  onPick: (zoneId: string) => void
+  onClose?: () => void
+}) {
   const levelId = useViewer((s) => s.selection.levelId)
   const size = useThree((s) => s.size)
   const gl = useThree((s) => s.gl)
@@ -140,7 +146,7 @@ export function RoomLabels({ source, roomId, onPick }: { source: ViewerSource; r
     })
   }, [levelId, source.nodes])
 
-  const tags = useRef(new Map<string, HTMLButtonElement>())
+  const tags = useRef(new Map<string, HTMLElement>())
   const dots = useRef(new Map<string, HTMLButtonElement>())
   const scratch = useMemo(() => ({ v: new THREE.Vector3() }), [])
   /** Each tag's size, kept by a ResizeObserver: never read from the layout in a frame. */
@@ -301,12 +307,17 @@ export function RoomLabels({ source, roomId, onPick }: { source: ViewerSource; r
             area={room.area}
             key={room.id}
             name={room.name}
+            onClose={onClose}
             onPick={onPick}
             picked={room.id === roomId}
             roomId={room.id}
             tagRef={(el) => {
               const before = tags.current.get(room.id)
-              if (before && before !== el) observer?.unobserve(before)
+              if (before && before !== el) {
+                observer?.unobserve(before)
+                // Tag switched between button and picked pill with ×: drop cached width until re-measured.
+                sizes.current.delete(room.id)
+              }
               if (el) {
                 tags.current.set(room.id, el)
                 observer?.observe(el)
@@ -399,15 +410,53 @@ const hover = (roomId: string) => ({
   },
 })
 
-function RoomTag({ roomId, name, area, picked, onPick, tagRef }: {
+function RoomTag({ roomId, name, area, picked, onPick, onClose, tagRef }: {
   roomId: string
   name: string
   area: number
   picked: boolean
   onPick: (zoneId: string) => void
-  tagRef: (el: HTMLButtonElement | null) => void
+  onClose?: () => void
+  tagRef: (el: HTMLElement | null) => void
 }) {
   const lit = useRoomHover((s) => s.id === roomId)
+  if (picked && onClose) {
+    return (
+      <div
+        className="pointer-events-auto absolute top-0 left-0 flex items-center gap-1 whitespace-nowrap rounded-full border border-foreground bg-foreground py-1 pr-1.5 pl-3 font-medium text-[13px] text-background shadow-sm backdrop-blur transition-[translate,background-color,border-color,color,opacity] duration-[160ms] ease-out"
+        data-room={roomId}
+        onWheel={passWheel}
+        ref={tagRef}
+        // placed by the frame loop; hidden until then
+        style={{ visibility: 'hidden' }}
+        {...hover(roomId)}
+      >
+        <button
+          aria-pressed="true"
+          className="flex items-center gap-2 rounded-full focus-visible:outline-2 focus-visible:outline-background focus-visible:outline-offset-2"
+          onClick={() => onPick(roomId)}
+          type="button"
+        >
+          <span>{name}</span>
+          <span className="font-mono font-normal text-[11px] text-background/75">{formatArea(area)}</span>
+        </button>
+        {/* data-silent: closing plays the deselect sound (`playPick(false)`) instead of the generic tap */}
+        <button
+          aria-label={`Close ${name}`}
+          className="ml-0.5 flex size-5 items-center justify-center rounded-full text-background/75 transition-colors hover:bg-background/20 hover:text-background focus-visible:outline-2 focus-visible:outline-background"
+          data-silent
+          onClick={(e) => {
+            e.stopPropagation()
+            onClose()
+          }}
+          title={`Close ${name}`}
+          type="button"
+        >
+          <X aria-hidden="true" className="size-3" />
+        </button>
+      </div>
+    )
+  }
   return (
     <button
       aria-pressed={picked}

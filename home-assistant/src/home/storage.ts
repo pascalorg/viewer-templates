@@ -5,7 +5,7 @@
  *
  *   {
  *     "version": 1,
- *     "preferences": { "roomLabels": true },
+ *     "preferences": { "roomLabels": true, "lighting": "pascal" },
  *     "projects": {
  *       "<project id>": {
  *         "homes": {
@@ -48,20 +48,25 @@ export type HomeRecord = {
   updatedAt: string
 }
 
+/** How the 3D scene is lit: Pascal's own daylight, sky and post-processing, or the lighter fast rig. */
+export type LightingMode = 'pascal' | 'fast'
+
 export type ViewerStore = {
   version: 1
-  preferences: { roomLabels: boolean }
+  preferences: { roomLabels: boolean; lighting: LightingMode }
   projects: Record<string, { homes: Record<string, HomeRecord> }>
 }
 
-const empty = (): ViewerStore => ({ version: 1, preferences: { roomLabels: true }, projects: {} })
+const empty = (): ViewerStore => ({ version: 1, preferences: { roomLabels: true, lighting: 'pascal' }, projects: {} })
 
 /** The whole document, with what earlier versions kept under keys of their own moved into it. */
 export function readStore(): ViewerStore {
   let store: ViewerStore
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null') as Partial<ViewerStore> | null
-    store = parsed?.version === 1 ? { ...empty(), ...parsed, preferences: { ...empty().preferences, ...parsed.preferences } } as ViewerStore : empty()
+    const preferences = { ...empty().preferences, ...parsed?.preferences }
+    if (preferences.lighting !== 'pascal' && preferences.lighting !== 'fast') preferences.lighting = 'pascal'
+    store = parsed?.version === 1 ? { ...empty(), ...parsed, preferences } as ViewerStore : empty()
   } catch {
     store = empty()
   }

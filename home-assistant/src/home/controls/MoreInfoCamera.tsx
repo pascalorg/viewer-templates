@@ -6,9 +6,10 @@
 
 import { mdiImageOffOutline, mdiVideo, mdiVideoOff } from '@mdi/js'
 import { useEffect, useRef, useState } from 'react'
-import type { HassEntity } from '../entities'
+import { type HassEntity, nameOf } from '../entities'
 import { useHass } from '../hass/connection'
 import type { EntityFormatters } from '../hass/names'
+import { triggerEntityPower, useOptimisticToggle, useOptimisticToggles } from '../optimisticToggle'
 import { resolveHassMediaUrl } from './mediaPlayer'
 import { MdiIcon } from './MdiIcon'
 import { type ServiceCallFn, supportsFeature, UNAVAILABLE } from './stateColors'
@@ -127,48 +128,88 @@ export function MoreInfoCamera({ entity, call, formatters }: MoreInfoCameraProps
       )}
 
       {supportsOnOff && !unavailable && (
-        <button
-          type="button"
-          onClick={() =>
-            void call('camera', isOff ? 'turn_on' : 'turn_off', { entity_id: entity.entity_id })
-          }
-          className="cursor-pointer rounded-full bg-foreground/8 px-3 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-foreground/15"
-        >
-          {isOff
-            ? formatters.localize('ui.card.common.turn_on') || 'Turn on'
-            : formatters.localize('ui.card.common.turn_off') || 'Turn off'}
-        </button>
+        <CameraPowerButton entity={entity} call={call} formatters={formatters} />
       )}
 
       {hasMotionDetection && (
-        <div className="flex items-center justify-between gap-3 rounded-xl bg-foreground/5 px-3 py-2">
-          <span className="text-sm text-foreground">
-            {formatters.formatEntityAttributeName(entity, 'motion_detection')}
-          </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={motionOn}
-            disabled={unavailable}
-            onClick={() =>
-              void call(
-                'camera',
-                motionOn ? 'disable_motion_detection' : 'enable_motion_detection',
-                { entity_id: entity.entity_id },
-              )
-            }
-            className={`relative h-6 w-10 shrink-0 cursor-pointer rounded-full transition-colors disabled:opacity-40 ${
-              motionOn ? 'bg-foreground' : 'bg-foreground/20'
-            }`}
-          >
-            <i
-              className={`absolute top-0.5 left-0.5 size-5 rounded-full bg-background shadow transition-transform ${
-                motionOn ? 'translate-x-4' : ''
-              }`}
-            />
-          </button>
-        </div>
+        <CameraMotionToggle entity={entity} call={call} formatters={formatters} unavailable={unavailable} motionOn={motionOn} />
       )}
+    </div>
+  )
+}
+
+function CameraPowerButton({ entity, call, formatters }: { entity: HassEntity; call: ServiceCallFn; formatters: EntityFormatters }) {
+  const optimistic = useOptimisticToggle(entity.entity_id, entity.state !== 'off')
+  return (
+    <button
+      type="button"
+      aria-busy={optimistic.pending || undefined}
+      title={optimistic.failed ? (optimistic.error ?? 'Failed to update') : undefined}
+      onClick={() => triggerEntityPower(call, entity, !optimistic.on)}
+      className={`inline-flex cursor-pointer items-center justify-center gap-2 rounded-full px-3 py-1.5 text-sm font-medium transition-colors ${
+        optimistic.failed
+          ? 'ha-switch-shake bg-red-500/20 text-red-600 ring-2 ring-red-500/75 dark:text-red-400'
+          : 'bg-foreground/8 text-foreground hover:bg-foreground/15'
+      }`}
+    >
+      {optimistic.pending && (
+        <span aria-hidden="true" className="size-3.5 animate-spin rounded-full border-2 border-current/30 border-t-current" />
+      )}
+      {!optimistic.on
+        ? formatters.localize('ui.card.common.turn_on') || 'Turn on'
+        : formatters.localize('ui.card.common.turn_off') || 'Turn off'}
+    </button>
+  )
+}
+
+function CameraMotionToggle({ entity, call, formatters, unavailable, motionOn }: {
+  entity: HassEntity
+  call: ServiceCallFn
+  formatters: EntityFormatters
+  unavailable: boolean
+  motionOn: boolean
+}) {
+  const key = `${entity.entity_id}:motion_detection`
+  const optimistic = useOptimisticToggle(key, motionOn)
+  const label = formatters.formatEntityAttributeName(entity, 'motion_detection')
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-xl bg-foreground/5 px-3 py-2">
+      <span className="text-sm text-foreground">{label}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={optimistic.on}
+        aria-busy={optimistic.pending || undefined}
+        aria-label={label}
+        title={optimistic.failed ? (optimistic.error ?? 'Failed to update') : (optimistic.pendingLabel ?? undefined)}
+        disabled={unavailable}
+        onClick={() => {
+          const next = !optimistic.on
+          useOptimisticToggles.getState().trigger(
+            key,
+            next,
+            () => call('camera', next ? 'enable_motion_detection' : 'disable_motion_detection', { entity_id: entity.entity_id }),
+            `${nameOf(entity)} ${label.toLowerCase()}`,
+          )
+        }}
+        className={`relative h-6 w-10 shrink-0 cursor-pointer rounded-full transition-colors disabled:opacity-40 ${
+          optimistic.failed
+            ? 'ha-switch-shake bg-red-500/25 ring-2 ring-red-500/75'
+            : optimistic.on
+              ? optimistic.pending ? 'bg-foreground/70' : 'bg-foreground'
+              : 'bg-foreground/20'
+        }`}
+      >
+        <i
+          className={`absolute top-0.5 left-0.5 grid size-5 place-items-center rounded-full bg-background shadow transition-transform ${
+            optimistic.on ? 'translate-x-4' : ''
+          } ${optimistic.pending ? 'opacity-85' : ''}`}
+        >
+          {optimistic.pending && (
+            <span aria-hidden="true" className="size-3 animate-spin rounded-full border-[1.5px] border-foreground/25 border-t-foreground" />
+          )}
+        </i>
+      </button>
     </div>
   )
 }

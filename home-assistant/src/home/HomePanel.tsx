@@ -52,8 +52,9 @@ import { MoreInfoLawnMower } from './controls/MoreInfoLawnMower'
 import { MoreInfoLight } from './controls/MoreInfoLight'
 import { MoreInfoLock } from './controls/MoreInfoLock'
 import { MoreInfoMediaPlayer } from './controls/MoreInfoMediaPlayer'
+import { isTvMediaPlayer, MoreInfoTv } from './controls/MoreInfoTv'
 import { TvWeatherControl } from './weather/TvWeatherControl'
-import { isTv } from './weather/weather'
+import { useHass } from './hass/connection'
 import { kindFromWords } from './link/classify'
 import { TvRemotePad, useRemoteFor } from './controls/TvRemotePad'
 import { MoreInfoInputBoolean, MoreInfoSiren, MoreInfoSwitch } from './controls/MoreInfoToggleDomains'
@@ -64,6 +65,7 @@ import { MoreInfoWaterHeater } from './controls/MoreInfoWaterHeater'
 import { MoreInfoWeather } from './controls/MoreInfoWeather'
 import { type EntityFormatters, useEntityFormatters } from './hass/names'
 import type { PinRefs } from './HomeEffects'
+import { effectiveIsOn, pendingToggleLabel, toggleEntityOptimistic, useOptimisticToggles } from './optimisticToggle'
 
 /* The Home panel: pins riding on the model, the device list by room, the selected device's card with
    Home Assistant's own controls for its domain, and the floor-field picker. Every control is a
@@ -206,11 +208,44 @@ export function lit(e: HassEntity) {
   }
 }
 
-export function Switch({ on, label, onChange }: { on: boolean; label: string; onChange: () => void }) {
+export function Switch({ on, label, onChange, pending = false, pendingLabel = null, failed = false, error = null }: {
+  on: boolean
+  label: string
+  onChange: () => void
+  pending?: boolean
+  pendingLabel?: string | null
+  failed?: boolean
+  error?: string | null
+}) {
   return (
-    <button type="button" role="switch" aria-checked={on} aria-label={label} onClick={onChange}
-      className={`relative h-6 w-10 shrink-0 rounded-full transition-colors ${on ? 'bg-foreground' : 'bg-foreground/20'}`}>
-      <i className={`absolute top-0.5 left-0.5 size-5 rounded-full bg-background shadow transition-transform ${on ? 'translate-x-4' : ''}`} />
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-busy={pending || undefined}
+      aria-label={label}
+      title={failed ? (error ?? 'Failed to update') : pending ? (pendingLabel ?? (on ? 'Turning on…' : 'Turning off…')) : undefined}
+      onClick={onChange}
+      className={`relative h-6 w-10 shrink-0 rounded-full transition-colors ${
+        failed
+          ? 'ha-switch-shake bg-red-500/25 ring-2 ring-red-500/75'
+          : on
+            ? pending ? 'bg-foreground/70' : 'bg-foreground'
+            : 'bg-foreground/20'
+      }`}
+    >
+      <i
+        className={`absolute top-0.5 left-0.5 grid size-5 place-items-center rounded-full bg-background shadow transition-transform ${
+          on ? 'translate-x-4' : ''
+        } ${pending ? 'opacity-85' : ''}`}
+      >
+        {pending && (
+          <span
+            aria-hidden="true"
+            className="size-3 animate-spin rounded-full border-[1.5px] border-foreground/25 border-t-foreground"
+          />
+        )}
+      </i>
     </button>
   )
 }
@@ -309,14 +344,22 @@ function simulateLabel(dc: string, on: boolean) {
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
-/** A media player's controls, plus a remote pad when the same device has a remote (a TV). */
+/** A media player's controls: TVs get the dedicated TV card (sources, D-pad, webOS extras), while speakers keep the generic player. */
 function MediaPlayerWithRemote({ e, entities, call, formatters }: { e: HassEntity; entities: HassEntities; call: Call; formatters: EntityFormatters }) {
+  const platform = useHass((s) => s.registryOf[e.entity_id]?.platform)
+  const tv = isTvMediaPlayer(e, platform)
   const remote = useRemoteFor(e, entities)
   return (
     <div className="flex flex-col gap-5">
-      <MoreInfoMediaPlayer entity={e} call={call} formatters={formatters} />
-      {remote && <TvRemotePad remote={remote} call={call} />}
-      {isTv(e) && <TvWeatherControl tvId={e.entity_id} tvName={nameOf(e)} entities={entities} formatters={formatters} />}
+      {tv ? (
+        <MoreInfoTv entity={e} entities={entities} call={call} formatters={formatters} />
+      ) : (
+        <>
+          <MoreInfoMediaPlayer entity={e} call={call} formatters={formatters} />
+          {remote && <TvRemotePad remote={remote} call={call} />}
+        </>
+      )}
+      {tv && <TvWeatherControl tvId={e.entity_id} tvName={nameOf(e)} entities={entities} formatters={formatters} />}
     </div>
   )
 }
@@ -669,8 +712,32 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
   isLab?: boolean
 }) {
   const history = useHistory(entities)
-  // an automation that just ran shows as a toast for a few seconds
-  const [toast, setToast] = useState<{ label: string; text: string } | null>(null)
+  const pendingToggles = useOptimisticToggles((s) => s.pending)
+  const failedToggles = useOptimisticToggles((s) => s.failed)
+  const lastToggleFailure = useOptimisticToggles((s) => s.lastFailure)
+  // Reconcile pending toggles (and clear late-arriving failure states) against prop entities too,
+  // covering Lab mode where entities don't come from `useHass`.
+  useEffect(() => {
+    const store = useOptimisticToggles.getState()
+    for (const [key, entry] of Object.entries(store.pending)) {
+      const entity = entities[key]
+      if (!entity) continue
+      const actual = isOn(entity)
+      if (actual === entry.targetOn) store.confirm(key, actual)
+    }
+    for (const [key, fail] of Object.entries(store.failed)) {
+      const entity = entities[key]
+      if (!entity) continue
+      if (isOn(entity) === fail.targetOn) store.clearFailure(key)
+    }
+    const notice = store.lastFailure
+    if (notice) {
+      const entity = entities[notice.key]
+      if (entity && isOn(entity) === notice.targetOn) store.clearFailure(notice.key)
+    }
+  }, [entities])
+  // an automation that just ran, a notice, or a failed toggle shows as a toast for a few seconds
+  const [toast, setToast] = useState<{ label: string; text: string; tone?: 'error' } | null>(null)
   useEffect(() => {
     if (lastCall?.source !== 'automation' || !lastCall.note) return
     setToast({ label: 'Automation', text: lastCall.note })
@@ -684,19 +751,27 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
     return () => clearTimeout(id)
   }, [notice])
   useEffect(() => {
+    if (!lastToggleFailure) {
+      setToast((t) => (t?.tone === 'error' ? null : t))
+      return
+    }
+    setToast({ label: `Couldn't update ${lastToggleFailure.label}`, text: lastToggleFailure.message, tone: 'error' })
+    const id = window.setTimeout(() => setToast(null), 4000)
+    return () => clearTimeout(id)
+  }, [lastToggleFailure])
+  useEffect(() => {
     const onKey = (ev: KeyboardEvent) => ev.key === 'Escape' && onSelect(null)
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [onSelect])
 
   const formatters = useEntityFormatters()
-  const toggle = (e: HassEntity) => {
-    const d = domainOf(e.entity_id)
-    if (d === 'climate') return call('climate', isOn(e) ? 'turn_off' : 'turn_on', { entity_id: e.entity_id })
-    return call(d, 'toggle', { entity_id: e.entity_id })
-  }
+  const toggle = (e: HassEntity) => toggleEntityOptimistic(call, e)
   const sel = selected ? entities[selected] : undefined
-  const active = devices.filter((d) => entities[d.entityId] && toggles(entities[d.entityId]!) && isOn(entities[d.entityId]))
+  const active = devices.filter((d) => {
+    const e = entities[d.entityId]
+    return e && toggles(e) && effectiveIsOn(e, pendingToggles)
+  })
   const switchable = devices.filter((d) => entities[d.entityId] && toggles(entities[d.entityId]!))
   const roomsWithDevices = areas
     .map((area) => ({ area, here: devices.filter((d) => d.anchor.area === area.id).map((d) => entities[d.entityId]).filter((e): e is HassEntity => !!e) }))
@@ -714,17 +789,31 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
 
   // a plain function, not a component, so rows aren't remounted every tick
   const row = (e: HassEntity) => {
-    const on = lit(e)
+    const canToggle = toggles(e)
+    const pend = pendingToggles[e.entity_id]
+    const fail = failedToggles[e.entity_id]
+    const switchedOn = effectiveIsOn(e, pendingToggles)
+    const on = canToggle ? switchedOn : lit(e)
     return (
       <div key={e.entity_id} className={`mx-1.5 flex items-center gap-2 rounded-xl px-2.5 py-1.5 ${selected === e.entity_id ? 'bg-foreground/8' : 'hover:bg-foreground/5'}`}>
         <button type="button" aria-pressed={selected === e.entity_id} onClick={() => onSelect(selected === e.entity_id ? null : e.entity_id)} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
-          <span className={`grid size-8 shrink-0 place-items-center rounded-[9px] transition-colors ${on ? 'bg-foreground text-background' : 'bg-foreground/8 text-muted-foreground'}`}><Icon e={e} /></span>
+          <span className={`grid size-8 shrink-0 place-items-center rounded-[9px] transition-colors ${on ? 'bg-foreground text-background' : 'bg-foreground/8 text-muted-foreground'} ${pend ? 'opacity-75' : ''}`}><Icon e={e} /></span>
           <span className="grid min-w-0">
             <b className="truncate font-medium text-sm">{nameOf(e)}</b>
-            <small className="truncate text-muted-foreground text-xs">{statusOf(e, formatters)}</small>
+            <small className="truncate text-muted-foreground text-xs">{pend ? pendingToggleLabel(pend.targetOn) : statusOf(e, formatters)}</small>
           </span>
         </button>
-        {toggles(e) && <Switch on={isOn(e)} label={`${nameOf(e)} power`} onChange={() => toggle(e)} />}
+        {canToggle && (
+          <Switch
+            on={switchedOn}
+            pending={Boolean(pend)}
+            pendingLabel={pend ? pendingToggleLabel(pend.targetOn) : null}
+            failed={Boolean(fail)}
+            error={fail?.message ?? null}
+            label={`${nameOf(e)} power`}
+            onChange={() => toggle(e)}
+          />
+        )}
       </div>
     )
   }
@@ -732,10 +821,17 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
   return (
     <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
       {toast && (
-        <div role="status" className="absolute top-4 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border/60 bg-background/95 px-4 py-2 text-sm shadow-lg backdrop-blur">
-          <i className="size-2 rounded-full bg-foreground" />
-          <span className="text-muted-foreground">{toast.label}</span>
-          <b className="font-medium">{toast.text}</b>
+        <div
+          role="status"
+          className={`absolute bottom-20 left-1/2 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2 rounded-full border px-4 py-2 text-sm shadow-lg backdrop-blur ${
+            toast.tone === 'error'
+              ? 'border-red-500/40 bg-background/95 text-foreground'
+              : 'border-border/60 bg-background/95'
+          }`}
+        >
+          <i className={`size-2 shrink-0 rounded-full ${toast.tone === 'error' ? 'bg-red-500' : 'bg-foreground'}`} />
+          <span className={`truncate ${toast.tone === 'error' ? 'font-medium text-red-600 dark:text-red-400' : 'text-muted-foreground'}`}>{toast.label}</span>
+          <b className="truncate font-medium">{toast.text}</b>
         </div>
       )}
       {/* pins ride on the model */}
@@ -743,11 +839,17 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
         const e = entities[d.entityId]
         if (!e) return null
         const focused = selected === d.entityId
-        const on = lit(e)
+        const canToggle = toggles(e)
+        const pend = pendingToggles[e.entity_id]
+        const fail = failedToggles[e.entity_id]
+        const switchedOn = effectiveIsOn(e, pendingToggles)
+        const on = canToggle ? switchedOn : lit(e)
         return (
           <button key={d.entityId} type="button" ref={(el) => void (pins.current[d.entityId] = el)} data-entity={d.entityId}
             onWheel={passWheel}
-            aria-label={focused && toggles(e) ? `Turn ${nameOf(e)} ${isOn(e) ? 'off' : 'on'}` : `Open ${nameOf(e)}`}
+            aria-busy={pend ? true : undefined}
+            aria-label={focused && canToggle ? `Turn ${nameOf(e)} ${switchedOn ? 'off' : 'on'}` : `Open ${nameOf(e)}`}
+            title={fail ? fail.message : pend ? pendingToggleLabel(pend.targetOn) : undefined}
             onClick={(ev) => {
               // a grouped pin zooms in on its group, so its pins spread apart; clicked again
               // (devices too close to ever separate) it lists them to pick from
@@ -766,20 +868,27 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
               }
               lastGroup.current = null
               setMenu(null)
-              if (focused && toggles(e)) toggle(e)
+              if (focused && canToggle) toggle(e)
               else onSelect(d.entityId)
             }}
             // the canvas sets the tooltip from these: one name, or every name in a group
             data-title={`${nameOf(e)} · ${statusOf(e, formatters)}`}
             data-name={nameOf(e)}
             // a pin grouped with others under it shows "+n" (data-more, set by the canvas)
-            // plain circles as in the site's viewer: dark and quiet when off, white with a soft halo when on
-            className={`group pointer-events-auto absolute top-0 left-0 grid place-items-center rounded-full transition-[opacity,scale] hover:scale-110 after:absolute after:-top-1 after:-right-1.5 after:hidden after:min-w-4 after:rounded-full after:bg-foreground after:px-1 after:text-center after:font-mono after:text-[9px] after:text-background after:leading-4 after:content-[attr(data-more)] data-[more]:after:block ${
-              selected && !focused ? 'opacity-30' : ''} ${focused ? 'size-10' : 'size-7'} ${on
-                ? 'bg-foreground text-background shadow-[0_0_0_4px_color-mix(in_oklab,var(--foreground)_16%,transparent)]'
-                : 'border border-foreground/15 bg-background/80 text-muted-foreground backdrop-blur'}`}>
+            // plain circles as in the site's viewer: dark and quiet when off, white with a soft halo when on.
+            // Raise the hovered/focused pin above every neighbouring pin so its hover label is never occluded.
+            className={`group pointer-events-auto absolute top-0 left-0 grid place-items-center rounded-full transition-[opacity,scale] hover:z-20 hover:scale-110 focus-visible:z-20 after:absolute after:-top-1 after:-right-1.5 after:hidden after:min-w-4 after:rounded-full after:bg-foreground after:px-1 after:text-center after:font-mono after:text-[9px] after:text-background after:leading-4 after:content-[attr(data-more)] data-[more]:after:block ${
+              focused ? 'z-10 size-10' : 'z-0 size-7'} ${selected && !focused ? 'opacity-30' : ''} ${
+                fail
+                  ? 'ha-switch-shake bg-red-500 text-white ring-2 ring-red-500/75'
+                  : on
+                    ? 'bg-foreground text-background shadow-[0_0_0_4px_color-mix(in_oklab,var(--foreground)_16%,transparent)]'
+                    : 'border border-foreground/15 bg-background/80 text-muted-foreground backdrop-blur'
+              } ${pend ? 'animate-pulse' : ''}`}>
             {/* icons only on the model: the name shows in a small label on hover */}
-            {focused && toggles(e) ? <Power /> : <Icon e={e} className={focused ? 'size-4.5' : 'size-3.5'} />}
+            {focused && canToggle ? (
+              pend ? <span aria-hidden="true" className="size-4 animate-spin rounded-full border-2 border-current/30 border-t-current" /> : <Power />
+            ) : <Icon e={e} className={focused ? 'size-4.5' : 'size-3.5'} />}
             <span className="pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 -translate-x-1/2 translate-y-1 whitespace-nowrap rounded-md bg-foreground px-2 py-1 text-[11px] text-background opacity-0 transition group-hover:translate-y-0 group-hover:opacity-100 group-data-[more]:hidden">
               {nameOf(e)}
             </span>
@@ -789,7 +898,7 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
 
       {/* the devices under a grouped pin that zooming could not separate */}
       {menu && (
-        <div role="menu" aria-label="Devices here" className="pointer-events-auto absolute z-10 grid w-56 -translate-x-1/2 gap-0.5 rounded-xl border border-border/60 bg-background/95 p-1 shadow-lg backdrop-blur" style={{ left: menu.x, top: menu.y }}>
+        <div role="menu" aria-label="Devices here" className="pointer-events-auto absolute z-30 grid w-56 -translate-x-1/2 gap-0.5 rounded-xl border border-border/60 bg-background/95 p-1 shadow-lg backdrop-blur" style={{ left: menu.x, top: menu.y }}>
           {menu.ids.map((id) => entities[id] && (
             <button key={id} type="button" role="menuitem" onClick={() => {
               setMenu(null)
@@ -808,7 +917,7 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
 
       {/* the device list, by room */}
       {/* ends above the Home Assistant bar at the bottom left (bottom-4, about 3rem tall) */}
-      <aside aria-label="Devices" data-label-avoid className="pointer-events-auto absolute top-4 left-4 flex max-h-[calc(100%-6rem)] w-72 flex-col overflow-hidden rounded-2xl border border-border/60 bg-background/90 shadow-lg backdrop-blur">
+      <aside aria-label="Devices" data-label-avoid className="pointer-events-auto absolute top-4 left-4 z-30 flex max-h-[calc(100%-6rem)] w-72 flex-col overflow-hidden rounded-2xl border border-border/60 bg-background/90 shadow-lg backdrop-blur">
         <header className="grid gap-1 border-border/60 border-b px-4 py-3">
           <b className="flex items-center gap-2 font-semibold leading-snug"><HomeAssistantLogo /><span className="min-w-0">{title}</span></b>
           {owner && <span className="truncate font-mono text-[10px] text-muted-foreground">By {owner}</span>}
@@ -837,7 +946,7 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
 
       {/* the selected device's card */}
       {sel && (
-        <section key={sel.entity_id} aria-label={`${nameOf(sel)} controls`} data-label-avoid className="ui-scroll pointer-events-auto absolute top-[var(--card-top,1rem)] right-[var(--card-right,1rem)] z-30 flex max-h-[calc(100%-var(--card-top,1rem)-var(--card-bottom,5rem))] w-80 flex-col gap-4 overflow-y-auto rounded-2xl border border-border/60 bg-background/90 p-4 shadow-lg backdrop-blur">
+        <section key={sel.entity_id} aria-label={`${nameOf(sel)} controls`} data-label-avoid className="ui-scroll pointer-events-auto absolute top-[var(--card-top,1rem)] right-[var(--card-right,1rem)] z-40 flex max-h-[calc(100%-var(--card-top,1rem)-var(--card-bottom,5rem))] w-80 flex-col gap-4 overflow-y-auto rounded-2xl border border-border/60 bg-background/90 p-4 shadow-lg backdrop-blur">
           <header className="flex items-center gap-3">
             <button type="button" onClick={() => onSelect(null)} aria-label="Back to all devices" className="grid size-8 place-items-center rounded-full hover:bg-foreground/5">
               <Svg><path d="m15 18-6-6 6-6" /></Svg>
@@ -846,7 +955,17 @@ export function HomePanel({ title, owner = null, devices, areas, entities, selec
               <b className="truncate font-semibold">{nameOf(sel)}</b>
               <small className="truncate text-muted-foreground text-xs">{areas.find((a) => a.id === devices.find((d) => d.entityId === sel.entity_id)?.anchor.area)?.name ?? 'Home'} · {sel.entity_id}</small>
             </span>
-            {toggles(sel) && !HIDE_HEADER_SWITCH.has(domainOf(sel.entity_id)) && <Switch on={isOn(sel)} label={`${nameOf(sel)} power`} onChange={() => toggle(sel)} />}
+            {toggles(sel) && !HIDE_HEADER_SWITCH.has(domainOf(sel.entity_id)) && (
+              <Switch
+                on={effectiveIsOn(sel, pendingToggles)}
+                pending={Boolean(pendingToggles[sel.entity_id])}
+                pendingLabel={pendingToggles[sel.entity_id] ? pendingToggleLabel(pendingToggles[sel.entity_id]!.targetOn) : null}
+                failed={Boolean(failedToggles[sel.entity_id])}
+                error={failedToggles[sel.entity_id]?.message ?? null}
+                label={`${nameOf(sel)} power`}
+                onChange={() => toggle(sel)}
+              />
+            )}
           </header>
           <div className="grid gap-4">
             <Controls e={sel} entities={entities} call={call} formatters={formatters} history={history[sel.entity_id] ?? []} layer={layer} onLayer={onLayer} onSelect={onSelect} areas={areas} isLab={isLab} />
