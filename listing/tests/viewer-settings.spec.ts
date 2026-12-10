@@ -209,6 +209,8 @@ for (const [name, body] of [
 }
 
 test('a manager sets the opening view, saves it with the read revision and sees Saved', async ({ page }) => {
+  // Two orbits, two saves and a clear: about 31 s in software rendering, so three times the budget.
+  test.slow()
   const camera = await recordCamera(page)
   const reads = await mockPascal(page, () => ({ body: sceneBody({ settings: settings({ v: 1, keep: 'me' }, { canConfigure: true }) }) }))
   await registry(page)
