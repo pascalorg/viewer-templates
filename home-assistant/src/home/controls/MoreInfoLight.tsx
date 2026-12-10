@@ -15,6 +15,7 @@ import { useEffect, useState } from 'react'
 import type { HassEntity } from '../entities'
 import { useHass } from '../hass/connection'
 import type { EntityFormatters } from '../hass/names'
+import { triggerEntityPower, useOptimisticToggle } from '../optimisticToggle'
 import { StateControlToggle } from './ControlSwitch'
 import { resolveAttributeIcon } from './icons'
 import {
@@ -76,9 +77,10 @@ export function MoreInfoLight({ entity, call, formatters }: MoreInfoLightProps) 
   const currentEffect =
     typeof entity.attributes.effect === 'string' ? entity.attributes.effect : undefined
 
+  const optimistic = useOptimisticToggle(entity.entity_id, entity.state === 'on')
+
   const handleToggle = () => {
-    const service = entity.state === 'on' ? 'turn_off' : 'turn_on'
-    void call('light', service, { entity_id: entity.entity_id })
+    triggerEntityPower(call, entity, !optimistic.on)
   }
 
   const handleSetWhite = () => {
@@ -118,16 +120,35 @@ export function MoreInfoLight({ entity, call, formatters }: MoreInfoLightProps) 
                 <button
                   type="button"
                   disabled={unavailable}
+                  aria-pressed={optimistic.on}
+                  aria-busy={optimistic.pending || undefined}
                   aria-label={
                     formatters.localize('ui.dialogs.more_info_control.light.toggle') || 'Toggle'
                   }
                   title={
-                    formatters.localize('ui.dialogs.more_info_control.light.toggle') || 'Toggle'
+                    optimistic.failed
+                      ? (optimistic.error ?? 'Failed to update')
+                      : optimistic.pending
+                        ? 'Waiting for Home Assistant…'
+                        : formatters.localize('ui.dialogs.more_info_control.light.toggle') || 'Toggle'
                   }
                   onClick={handleToggle}
-                  className="grid size-10 place-items-center rounded-full text-foreground transition-colors hover:bg-foreground/10 disabled:cursor-not-allowed disabled:opacity-40"
+                  className={`grid size-10 place-items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                    optimistic.failed
+                      ? 'ha-switch-shake bg-red-500/20 text-red-500 ring-2 ring-red-500/75'
+                      : optimistic.on
+                        ? 'text-foreground hover:bg-foreground/10'
+                        : 'text-muted-foreground hover:bg-foreground/10'
+                  }`}
                 >
-                  <MdiIcon path={mdiPower} size={20} />
+                  {optimistic.pending ? (
+                    <span
+                      aria-hidden="true"
+                      className="size-4 animate-spin rounded-full border-2 border-current/30 border-t-current"
+                    />
+                  ) : (
+                    <MdiIcon path={mdiPower} size={20} />
+                  )}
                 </button>
               )}
 

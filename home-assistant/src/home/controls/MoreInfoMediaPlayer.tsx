@@ -14,9 +14,10 @@ import {
   mdiVolumePlus,
 } from '@mdi/js'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { HassEntity } from '../entities'
+import { isOn as isEntityOn, type HassEntity } from '../entities'
 import { useHass } from '../hass/connection'
 import type { EntityFormatters } from '../hass/names'
+import { triggerEntityPower, useOptimisticToggle } from '../optimisticToggle'
 import { ControlSlider } from './ControlSlider'
 import {
   cleanupMediaTitle,
@@ -152,6 +153,7 @@ export type MoreInfoMediaPlayerProps = {
 
 export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaPlayerProps) {
   const hassUrl = useHass((s) => s.hassUrl)
+  const optimistic = useOptimisticToggle(entity.entity_id, isEntityOn(entity))
   const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null)
   const [draggingSeek, setDraggingSeek] = useState<number | undefined>(undefined)
   const [, setTick] = useState(0)
@@ -563,24 +565,42 @@ export function MoreInfoMediaPlayer({ entity, call, formatters }: MoreInfoMediaP
             {turnOn && (
               <button
                 type="button"
+                aria-busy={optimistic.pending || undefined}
                 aria-label={actionLabel(turnOn.action)}
-                title={actionLabel(turnOn.action)}
-                onClick={() => void handleMediaControlClick(call, entity, turnOn.action)}
-                className="grid size-10 cursor-pointer place-items-center rounded-full bg-foreground/8 text-foreground transition-colors hover:bg-foreground/15 focus-visible:outline-2 focus-visible:outline-ring"
+                title={optimistic.failed ? (optimistic.error ?? 'Failed to update') : (optimistic.pendingLabel ?? actionLabel(turnOn.action))}
+                onClick={() => triggerEntityPower(call, entity, true)}
+                className={`grid size-10 cursor-pointer place-items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-ring ${
+                  optimistic.failed
+                    ? 'ha-switch-shake bg-red-500/20 text-red-600 ring-2 ring-red-500/75 dark:text-red-400'
+                    : 'bg-foreground/8 text-foreground hover:bg-foreground/15'
+                }`}
               >
-                <MdiIcon path={turnOn.icon} size={20} />
+                {optimistic.pending ? (
+                  <span aria-hidden="true" className="size-4 animate-spin rounded-full border-2 border-current/30 border-t-current" />
+                ) : (
+                  <MdiIcon path={turnOn.icon} size={20} />
+                )}
               </button>
             )}
 
             {turnOff && (
               <button
                 type="button"
+                aria-busy={optimistic.pending || undefined}
                 aria-label={actionLabel(turnOff.action)}
-                title={actionLabel(turnOff.action)}
-                onClick={() => void handleMediaControlClick(call, entity, turnOff.action)}
-                className="grid size-10 cursor-pointer place-items-center rounded-full bg-foreground/8 text-foreground transition-colors hover:bg-foreground/15 focus-visible:outline-2 focus-visible:outline-ring"
+                title={optimistic.failed ? (optimistic.error ?? 'Failed to update') : (optimistic.pendingLabel ?? actionLabel(turnOff.action))}
+                onClick={() => triggerEntityPower(call, entity, false)}
+                className={`grid size-10 cursor-pointer place-items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-ring ${
+                  optimistic.failed
+                    ? 'ha-switch-shake bg-red-500/20 text-red-600 ring-2 ring-red-500/75 dark:text-red-400'
+                    : 'bg-foreground/8 text-foreground hover:bg-foreground/15'
+                }`}
               >
-                <MdiIcon path={turnOff.icon} size={20} />
+                {optimistic.pending ? (
+                  <span aria-hidden="true" className="size-4 animate-spin rounded-full border-2 border-current/30 border-t-current" />
+                ) : (
+                  <MdiIcon path={turnOff.icon} size={20} />
+                )}
               </button>
             )}
           </div>

@@ -1,30 +1,32 @@
 import { type AnyNodeId, initSpatialGridSync, operateItem, sceneRegistry, toggleDoorOpenState, toggleWindowOpenState, useInteractive, useScene } from '@pascal-app/core'
-import { InteractiveSystem, SceneEnvironment, useViewer, Viewer } from '@pascal-app/viewer'
-import { frameViewerNode, selectViewerLevel, useViewerFloorDisplay, type ViewerSource } from '@pascal-app/viewer/ui'
+import { InteractiveSystem, resolveLocation, SceneEnvironment, solarClockMinutes, useViewer, Viewer } from '@pascal-app/viewer'
+import { frameViewerNode, selectViewerLevel, SkyControl, useViewerFloorDisplay, type ViewerSource } from '@pascal-app/viewer/ui'
 import { useThree } from '@react-three/fiber'
-import { LayoutGrid, Tag, X } from 'lucide-react'
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { LayoutGrid, Tag } from 'lucide-react'
+import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
 import type { SceneResponse } from '../pascal'
 import { pluginInstallStateOf, publishedSceneSetup } from '../runtime/plugins'
-import { CameraRig, type CameraView } from './CameraRig'
-import type { Area, FieldKind } from './entities'
+import { CameraRig, type CameraSnapshot, type CameraView } from './CameraRig'
+import { type Area, type FieldKind, skyFor } from './entities'
 import { livePosition } from './effects/common'
 import { HomeLoader, useSplashFade } from './Splash'
 import { type HomeLayer, HomeOverlay, HomeScene, useHomeLayer } from './HomeLayer'
 import { useHass } from './hass/connection'
 import { RoomGrid } from './rooms/RoomGrid'
-import { WeatherPreviewPanel } from './sky/WeatherPreview'
-import { KeyShadowOnChange, LampLights } from './lighting'
+import { usePreviewEntities, useWeatherPreview, WeatherPreviewPanel } from './sky/WeatherPreview'
+import { KeyShadowOnChange, LampLights, PascalHassLights, useLightingMode } from './lighting'
 import { ExplorePanel, useSceneLevels } from './explore/ExplorePanel'
 import { RoomLabels } from './explore/RoomLabels'
 import { useIsCompact } from './explore/useIsCompact'
+import type { SkyCover } from './sketch/HomeNoir'
 import { insideOutline, roomOf } from './sketch/roomInk'
 import { readStore, updateStore } from './storage'
 import { playPick, useUiSounds } from './sound'
 import { HelpGuide } from './sketch/HelpGuide'
 import { SunVignette } from './sketch/sunLook'
-import { SettingsMenu, ThemeSwitch } from './sketch/SettingsMenu'
+import { SettingsMenu, ThemeSwitch, useLook } from './sketch/SettingsMenu'
+import { defaultWeatherId } from './weather/weather'
 
 /* A Pascal project as the effects lab shows its home (src/lab/Lab.tsx), with the visitor's own
    Home Assistant in place of the lab's simulated one: the guided tour's wireframe in light or dark,
@@ -98,10 +100,133 @@ function HomeStage({ projectId, ownerName, title, sceneReady, onSceneReady, scen
   sceneKey: string
 }) {
   const nodes = useScene((s) => s.nodes)
+  const lighting = useLightingMode((s) => s.mode)
+  const pascal = lighting === 'pascal'
+  // Each lighting mode owns its own `<Viewer>` (and WebGPURenderer): toggling daylight in place on
+  // one renderer leaks RenderObjects and can trigger WebGPU empty-MRT shader errors when pipelines
+  // rebuild. Keep camera position and initial readiness outside `<Viewer>` so switches feel instant
+  // without re-showing the splash or dropping device selection / links / picked room.
+  const cameraSnapshot = useRef<CameraSnapshot | null>(null)
+  const readySceneKey = useRef(sceneKey)
+  const viewerKey = `${sceneKey}:${lighting}`
+  const [readyViewerKey, setReadyViewerKey] = useState('')
+  const viewerReady = readyViewerKey === viewerKey
+  useEffect(() => {
+    if (readySceneKey.current !== sceneKey) {
+      readySceneKey.current = sceneKey
+      cameraSnapshot.current = null
+      onSceneReady(false)
+    }
+  }, [sceneKey, onSceneReady])
+  const handleViewerReady = useCallback((ready: boolean) => {
+    setReadyViewerKey(ready ? viewerKey : '')
+    if (ready) onSceneReady(true)
+  }, [viewerKey, onSceneReady])
   const source = useMemo<ViewerSource>(() => ({ nodes, objectFor: (id) => sceneRegistry.nodes.get(id) }), [nodes])
   const home = useHomeLayer({ projectId, source, ready: sceneReady })
+  // Textures stay on across both lighting modes: with a saved "textures off" preference Pascal
+  // paints every model in plain clay and turns daylight off. Restore the visitor's own on close.
+  useLayoutEffect(() => {
+    const saved = useViewer.getState().textures
+    const apply = () => {
+      if (!useViewer.getState().textures) useViewer.setState({ textures: true })
+    }
+    apply()
+    const unsubscribe = useViewer.subscribe((state) => {
+      if (!state.textures) apply()
+    })
+    const leave = () => useViewer.setState({ textures: saved })
+    window.addEventListener('pagehide', leave)
+    window.addEventListener('pageshow', apply)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('pagehide', leave)
+      window.removeEventListener('pageshow', apply)
+      useViewer.setState({ textures: saved })
+    }
+  }, [])
   const areaOf = useHass((s) => s.areaOf)
   const call = useHass((s) => s.call)
+  const location = useHass((s) => s.location)
+  const { dark } = useLook()
+
+  // Sync Home Assistant's live sun, home location and weather into Pascal's viewer store outside
+  // `<Viewer>`, so switching lighting modes never resets a time or cloud cover picked in `SkyControl`.
+  // Default stays automatic (`skyLive: true` once connected); manual picks in `SkyControl` stay sticky
+  // until the visitor turns the live clock back on.
+  const previewOn = useWeatherPreview((s) => s.on)
+  const previewHour = useWeatherPreview((s) => s.hour)
+  const previewEntities = usePreviewEntities(home.entities)
+  const weatherId = home.connected ? defaultWeatherId(previewEntities) : null
+  const condition = weatherId ? previewEntities[weatherId]?.state : undefined
+  const haSky: SkyCover = !condition || condition === 'unavailable' || condition === 'unknown' ? 'fair' : skyFor(condition)
+  const site = useScene((state) => {
+    for (const id of state.rootNodeIds) {
+      const node = state.nodes[id]
+      if (node?.type === 'site') return node
+    }
+    return undefined
+  })
+  const skySync = useRef<{ sceneKey: string; connected: boolean; preview: boolean; weather: SkyCover | null }>({
+    sceneKey,
+    connected: false,
+    preview: false,
+    weather: null,
+  })
+  useEffect(() => {
+    const sync = skySync.current
+    if (sync.sceneKey !== sceneKey) {
+      sync.sceneKey = sceneKey
+      sync.connected = false
+      sync.preview = false
+      sync.weather = null
+    }
+    const state = useViewer.getState()
+    const patch: Partial<typeof state> = {}
+    if (!home.connected) {
+      if (sync.connected) {
+        if (state.timeOfDay !== 'midday') patch.timeOfDay = 'midday'
+        if (state.timeOfDayMinutes !== null) patch.timeOfDayMinutes = null
+        if (state.skyLive !== false) patch.skyLive = false
+        if (state.weather !== 'fair') patch.weather = 'fair'
+        sync.connected = false
+        sync.preview = false
+        sync.weather = null
+      }
+    } else {
+      const haLocation = location ? { lat: location.latitude, lng: location.longitude } : null
+      if (haLocation && (state.deviceLocation?.lat !== haLocation.lat || state.deviceLocation?.lng !== haLocation.lng)) {
+        patch.deviceLocation = haLocation
+      }
+      if (previewOn) {
+        const { location: resolved } = resolveLocation(site as Parameters<typeof resolveLocation>[0], haLocation ?? state.deviceLocation)
+        const day = new Date()
+        day.setHours(0, 0, 0, 0)
+        const at = new Date(day.getTime() + previewHour * 3_600_000)
+        const minutes = Math.max(0, Math.min(1440, Math.round(solarClockMinutes(at, resolved.lng))))
+        if (state.skyLive !== false) patch.skyLive = false
+        if (state.timeOfDayMinutes !== minutes) patch.timeOfDayMinutes = minutes
+        if (state.weather !== haSky) patch.weather = haSky
+        sync.connected = true
+        sync.preview = true
+        sync.weather = haSky
+      } else if (!sync.connected || sync.preview) {
+        // First connect or leaving WeatherPreview: default to the live sun and home weather.
+        if (state.skyLive !== true) patch.skyLive = true
+        if (state.timeOfDayMinutes !== null) patch.timeOfDayMinutes = null
+        if (state.weather !== haSky) patch.weather = haSky
+        sync.connected = true
+        sync.preview = false
+        sync.weather = haSky
+      } else if (haSky !== sync.weather) {
+        // HA weather changed after connect: follow it automatically while live sky is on.
+        if (state.skyLive && state.weather !== haSky) patch.weather = haSky
+        sync.weather = haSky
+      }
+    }
+    if (Object.keys(patch).length > 0) useViewer.setState(patch)
+  }, [home.connected, haSky, location, previewOn, previewHour, site, sceneKey])
+
   const [roomsOpen, setRoomsOpen] = useState(false)
   useEffect(() => {
     if (!home.connected) setRoomsOpen(false)
@@ -202,7 +327,11 @@ function HomeStage({ projectId, ownerName, title, sceneReady, onSceneReady, scen
     })
     setLabels(on)
   }, [])
-  const roomName = roomId ? ((nodes[roomId as keyof typeof nodes] as { name?: string } | undefined)?.name || 'room') : null
+  // closes the picked room with the deselect sound (used by the room card ×, plan pill ×, and Escape)
+  const closeRoom = useCallback(() => {
+    playPick(false)
+    pickRoom(null)
+  }, [pickRoom])
   // a room's label in 3D picks it as the panel's list does: framed, then picked
   const pickRoomLabel = useCallback((id: string) => {
     frameViewerNode(id, source)
@@ -215,12 +344,11 @@ function HomeStage({ projectId, ownerName, title, sceneReady, onSceneReady, scen
       if (e.key !== 'Escape') return
       const t = e.target as HTMLElement | null
       if (t?.closest('input, textarea, select, [contenteditable="true"]')) return
-      playPick(false)
-      pickRoom(null)
+      closeRoom()
     }
     addEventListener('keydown', onKey)
     return () => removeEventListener('keydown', onKey)
-  }, [roomId, pickRoom])
+  }, [roomId, closeRoom])
   const shownLevel = useViewer((s) => s.selection.levelId)
   useEffect(() => {
     const zone = roomId ? (nodes[roomId as keyof typeof nodes] as { parentId?: string | null } | undefined) : undefined
@@ -259,27 +387,35 @@ function HomeStage({ projectId, ownerName, title, sceneReady, onSceneReady, scen
 
   return (
     <>
-      {/* as the guided tour: no daylight sky, so its Noir or paper theme and light rig show */}
-      <Viewer daylight={false} defaultRender={{ shading: 'rendered' }} onSceneReadyChange={onSceneReady} renderContext="viewer" sceneReadyKey={sceneKey} selectionManager="custom" useBvh={false}>
+      {/* Pascal mode uses Pascal's own daylight, sky, shadows, post-processing and lamp pool; fast mode swaps in the lighter Noir/paper rig.
+          Keyed on `lighting` so each mode starts with a clean WebGPURenderer and post-processing pipeline while camera, room and links survive. */}
+      <Viewer key={lighting} daylight={pascal} defaultRender={{ shading: 'rendered', textures: true }} onSceneReadyChange={handleViewerReady} renderContext="viewer" sceneReadyKey={`${sceneKey}:${lighting}`} selectionManager="custom" useBvh={false}>
         <SceneEnvironment />
-        {/* a few lights for the linked lamps that are on, in place of Pascal's pool; the key's shadow on change only */}
-        <LampLights keep={home.kept} />
-        <KeyShadowOnChange />
-        <CameraRig device={device} group={group} home={view} />
+        {pascal ? (
+          // Pascal's daylight room system owns catalog lamps; these slots add Home Assistant brightness, colour and room-linked lights
+          home.connected && <PascalHassLights />
+        ) : (
+          // Fast mode: a few lights for the linked lamps that are on, in place of Pascal's pool; the key's shadow on change only
+          <>
+            <LampLights keep={home.kept} />
+            <KeyShadowOnChange />
+          </>
+        )}
+        <CameraRig device={device} group={group} home={view} snapshot={cameraSnapshot} />
         {import.meta.env.DEV && <DevHandle />}
         <InteractiveSystem />
         {/* in the picked room, a click on a piece of furniture opens its links */}
         <ItemPicker home={home} nodes={nodes} onPick={pickItem} roomId={roomId} source={source} />
-        {/* each room of the floor shown, named on the plan: a label picks its room */}
-        {labels && <RoomLabels onPick={pickRoomLabel} roomId={roomId} source={source} />}
-        {/* the guided tour's wireframe over everything but what Home Assistant drives and the picked room, and their effects */}
-        <HomeScene home={home} layer={layer} onPress={press} pins={pins} room={roomId} selected={selected} />
+        {/* each room of the floor shown, named on the plan: a label picks its room, and its × closes it */}
+        {labels && <RoomLabels onClose={closeRoom} onPick={pickRoomLabel} roomId={roomId} source={source} />}
+        {/* Pascal daylight stage or fast rig, room cutaway and outline, and the devices' effects */}
+        <HomeScene home={home} layer={layer} lighting={lighting} onPress={press} pins={pins} ready={viewerReady} room={roomId} selected={selected} />
       </Viewer>
-      {/* the sun's vignette, as Pascal's daylight look draws it, over the 3D view and under the panels */}
-      <SunVignette />
+      {/* Fast mode's CSS vignette; Pascal's daylight draws its own in post-processing */}
+      {!pascal && <SunVignette />}
 
       <div className="contents" style={cardPlace}>
-      <HomeOverlay home={home} itemId={itemId} layer={layer} onCloseItem={() => setItemId(null)} onGroup={zoomTo} onLayer={setLayer} onSelect={select} pins={pins}
+      <HomeOverlay home={home} itemId={itemId} layer={layer} onCloseItem={() => setItemId(null)} onCloseRoom={closeRoom} onGroup={zoomTo} onLayer={setLayer} onSelect={select} pins={pins}
         owner={ownerName} roomId={roomId} selected={selected} title={title} />
 
       </div>
@@ -288,15 +424,10 @@ function HomeStage({ projectId, ownerName, title, sceneReady, onSceneReady, scen
       <ExplorePanel compact={compact} embed={false} levels={levels} mobileOpen={mobileExploreOpen} onMobileOpenChange={setMobileExploreOpen}
         onOpenChange={setExploreOpen} onRoomSelect={pickRoom} open={exploreOpen} ownerName={ownerName} projectName={title} selectedRoomId={roomId} source={source} />
 
-      {/* bottom right (over the Home Assistant pill on a phone): let the picked room go (not everyone knows Escape, and a tablet has none),
-          the rooms' labels on or off, light or dark, the guide to linking devices, and the settings (solid or glass) */}
+      {/* bottom right (over the Home Assistant pill on a phone): Pascal's sky/time-of-day picker,
+          easy access, the rooms' labels on or off, light or dark, the guide to linking devices, and the settings */}
       <div ref={toolbar} data-label-avoid className="pointer-events-none absolute right-4 bottom-[4.75rem] z-30 flex flex-wrap items-center justify-end gap-2 sm:right-6 sm:bottom-6">
-        {roomName && (
-          <button aria-label={`Deselect ${roomName}`} className={TOOL} onClick={() => pickRoom(null)} type="button">
-            <X aria-hidden="true" className="h-3.5 w-3.5" />
-            <span className="max-w-40 truncate">Deselect {roomName}</span>
-          </button>
-        )}
+        <SkyControl className="static" dark={dark} height={40} style={{ position: 'static', bottom: 'auto' }} />
         {home.connected && (
           <button
             aria-expanded={roomsOpen}

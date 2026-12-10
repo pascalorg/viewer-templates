@@ -16,6 +16,7 @@ import { mdiPlay, mdiRemote, mdiStop } from '@mdi/js'
 import { type ReactNode, useEffect, useState } from 'react'
 import { type HassEntities, type HassEntity, nameOf } from '../entities'
 import type { EntityFormatters } from '../hass/names'
+import { triggerEntityPower, useOptimisticToggle } from '../optimisticToggle'
 import { ControlButton, ControlButtonGroup } from './ControlButton'
 import { MdiIcon } from './MdiIcon'
 import { SelectMenu } from './SelectMenu'
@@ -296,7 +297,7 @@ export function MoreInfoScript({ entity, call, formatters }: HelperProps) {
 
 export function MoreInfoAutomation({ entity, call, formatters }: HelperProps) {
   const unavailable = entity.state === UNAVAILABLE
-  const on = entity.state === 'on'
+  const optimistic = useOptimisticToggle(entity.entity_id, entity.state === 'on')
   const neverLabel = formatters.localize('ui.components.relative_time.never') || 'Never'
   const lastTriggered =
     typeof entity.attributes.last_triggered === 'string'
@@ -312,20 +313,28 @@ export function MoreInfoAutomation({ entity, call, formatters }: HelperProps) {
         <button
           type="button"
           role="switch"
-          aria-checked={on}
+          aria-checked={optimistic.on}
+          aria-busy={optimistic.pending || undefined}
+          title={optimistic.failed ? (optimistic.error ?? 'Failed to update') : (optimistic.pendingLabel ?? undefined)}
           disabled={unavailable}
-          onClick={() =>
-            void call('automation', on ? 'turn_off' : 'turn_on', { entity_id: entity.entity_id })
-          }
+          onClick={() => triggerEntityPower(call, entity, !optimistic.on)}
           className={`relative h-6 w-10 shrink-0 cursor-pointer rounded-full transition-colors disabled:opacity-40 ${
-            on ? 'bg-foreground' : 'bg-foreground/20'
+            optimistic.failed
+              ? 'ha-switch-shake bg-red-500/25 ring-2 ring-red-500/75'
+              : optimistic.on
+                ? optimistic.pending ? 'bg-foreground/70' : 'bg-foreground'
+                : 'bg-foreground/20'
           }`}
         >
           <i
-            className={`absolute top-0.5 left-0.5 size-5 rounded-full bg-background shadow transition-transform ${
-              on ? 'translate-x-4' : ''
-            }`}
-          />
+            className={`absolute top-0.5 left-0.5 grid size-5 place-items-center rounded-full bg-background shadow transition-transform ${
+              optimistic.on ? 'translate-x-4' : ''
+            } ${optimistic.pending ? 'opacity-85' : ''}`}
+          >
+            {optimistic.pending && (
+              <span aria-hidden="true" className="size-3 animate-spin rounded-full border-[1.5px] border-foreground/25 border-t-foreground" />
+            )}
+          </i>
         </button>
       </div>
 

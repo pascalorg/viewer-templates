@@ -152,6 +152,8 @@ export type Anchor = {
   size?: V3
   /** Where its effect starts, relative to `position` in the device's own axes (an AC's louver). */
   outlet?: V3
+  /** Measured screen rectangle on a TV model (exact width and height in m, centred at `position`). */
+  screen?: { width: number; height: number }
 }
 
 /** A room, as the floor field maps it: its floor rectangle in plan (x0, z0, x1, z1). */

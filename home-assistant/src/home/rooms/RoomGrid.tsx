@@ -32,6 +32,14 @@ import {
   useHistory,
   type Call,
 } from '../HomePanel'
+import {
+  effectiveIsOn,
+  pendingToggleLabel,
+  toggleEntityOptimistic,
+  triggerEntityPower,
+  useOptimisticToggle,
+  useOptimisticToggles,
+} from '../optimisticToggle'
 import type { AreaPairing } from '../link/match'
 import {
   availableCategories,
@@ -64,15 +72,14 @@ export type RoomGridProps = {
 }
 
 function toggleEntity(call: Call, e: HassEntity) {
-  const d = domainOf(e.entity_id)
-  if (d === 'climate') return call('climate', isOn(e) ? 'turn_off' : 'turn_on', { entity_id: e.entity_id })
-  return call(d, 'toggle', { entity_id: e.entity_id })
+  toggleEntityOptimistic(call, e)
 }
 
 function turnOffRoom(call: Call, entities: HassEntity[]) {
+  const pending = useOptimisticToggles.getState().pending
   for (const e of entities) {
-    if (!canTurnOff(e)) continue
-    void call(domainOf(e.entity_id), 'turn_off', { entity_id: e.entity_id })
+    if (!canTurnOff(e) && !pending[e.entity_id]?.targetOn) continue
+    triggerEntityPower(call, e, false)
   }
 }
 
@@ -118,9 +125,11 @@ function EntityTile({
   onOpen: (id: string, trigger: HTMLButtonElement) => void
 }) {
   const d = domainOf(e.entity_id)
-  const isLitLight = d === 'light' && isOn(e)
+  const toggleable = isToggleable(e)
+  const optimistic = useOptimisticToggle(e.entity_id, isOn(e))
+  const isLitLight = d === 'light' && optimistic.on
   const lightTint = isLitLight ? lightColor(e) : null
-  const activeState = !isLitLight && lit(e) && stateActive(e)
+  const activeState = !isLitLight && (toggleable ? optimistic.on : lit(e)) && (toggleable ? optimistic.on : stateActive(e))
   const stateTint = activeState ? stateColorCss(e) : null
 
   const tileStyle: CSSProperties | undefined = lightTint
@@ -173,11 +182,21 @@ function EntityTile({
         <span className="grid min-w-0">
           <b className="truncate font-medium text-sm leading-tight">{nameOf(e)}</b>
           <small className="mt-0.5 truncate text-muted-foreground text-xs leading-tight">
-            {statusOf(e, formatters)}
+            {optimistic.pendingLabel ?? statusOf(e, formatters)}
           </small>
         </span>
       </button>
-      {isToggleable(e) && <Switch on={isOn(e)} label={`${nameOf(e)} power`} onChange={() => toggleEntity(call, e)} />}
+      {toggleable && (
+        <Switch
+          on={optimistic.on}
+          pending={optimistic.pending}
+          pendingLabel={optimistic.pendingLabel}
+          failed={optimistic.failed}
+          error={optimistic.error}
+          label={`${nameOf(e)} power`}
+          onChange={() => toggleEntity(call, e)}
+        />
+      )}
     </div>
   )
 }
@@ -404,6 +423,22 @@ export function RoomGrid({
   const [otherExpanded, setOtherExpanded] = useState(false)
   const [openEntityId, setOpenEntityId] = useState<string | null>(null)
 
+  const pendingToggles = useOptimisticToggles((s) => s.pending)
+  const failedToggles = useOptimisticToggles((s) => s.failed)
+  const lastToggleFailure = useOptimisticToggles((s) => s.lastFailure)
+  const [failToast, setFailToast] = useState<{ label: string; message: string } | null>(null)
+  const mountedAt = useRef(Date.now())
+  useEffect(() => {
+    if (!lastToggleFailure) {
+      setFailToast(null)
+      return
+    }
+    if (lastToggleFailure.at < mountedAt.current) return
+    setFailToast({ label: lastToggleFailure.label, message: lastToggleFailure.message })
+    const id = window.setTimeout(() => setFailToast(null), 4000)
+    return () => clearTimeout(id)
+  }, [lastToggleFailure])
+
   const formatters = useEntityFormatters()
   const history = useHistory(entities)
   const sheetId = useId()
@@ -526,6 +561,13 @@ export function RoomGrid({
         aria-label="Easy access"
         className="rooms-window-in ui-glass corner-smooth relative flex h-full w-full max-w-[1280px] flex-col overflow-hidden rounded-2xl border border-border/60 bg-background/90 text-foreground backdrop-blur-xl sm:max-h-[min(860px,calc(100%-1rem))] sm:rounded-3xl"
       >
+        {failToast && (
+          <div role="status" className="pointer-events-none absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-red-500/40 bg-background/95 px-4 py-1.5 text-xs shadow-lg backdrop-blur">
+            <i className="size-2 rounded-full bg-red-500" />
+            <span className="font-medium text-red-600 dark:text-red-400">Couldn&apos;t update {failToast.label}</span>
+            <b className="font-medium">{failToast.message}</b>
+          </div>
+        )}
         <header className="relative z-10 flex-none border-foreground/10 border-b px-4 py-3.5 sm:px-6">
           <div className="flex flex-col gap-2.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -792,7 +834,11 @@ export function RoomGrid({
                 </span>
                 {isToggleable(openEntityObj) && !HIDE_HEADER_SWITCH.has(domainOf(openEntityObj.entity_id)) && (
                   <Switch
-                    on={isOn(openEntityObj)}
+                    on={effectiveIsOn(openEntityObj, pendingToggles)}
+                    pending={Boolean(pendingToggles[openEntityObj.entity_id])}
+                    pendingLabel={pendingToggles[openEntityObj.entity_id] ? pendingToggleLabel(pendingToggles[openEntityObj.entity_id]!.targetOn) : null}
+                    failed={Boolean(failedToggles[openEntityObj.entity_id])}
+                    error={failedToggles[openEntityObj.entity_id]?.message ?? null}
                     label={`${nameOf(openEntityObj)} power`}
                     onChange={() => toggleEntity(call, openEntityObj)}
                   />

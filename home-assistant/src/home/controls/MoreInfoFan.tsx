@@ -18,6 +18,7 @@ import {
 } from '@mdi/js'
 import type { HassEntity } from '../entities'
 import type { EntityFormatters } from '../hass/names'
+import { triggerEntityPower, useOptimisticToggle } from '../optimisticToggle'
 import { ControlSelect, type ControlSelectOption } from './ControlSelect'
 import { ControlSlider } from './ControlSlider'
 import { StateControlToggle } from './ControlSwitch'
@@ -222,9 +223,10 @@ export function MoreInfoFan({ entity, call, formatters }: MoreInfoFanProps) {
     typeof entity.attributes.direction === 'string' ? entity.attributes.direction : undefined
   const currentOscillating = entity.attributes.oscillating ? 'true' : 'false'
 
+  const optimistic = useOptimisticToggle(entity.entity_id, entity.state === 'on')
+
   const handleToggle = () => {
-    const service = entity.state === 'on' ? 'turn_off' : 'turn_on'
-    void call('fan', service, { entity_id: entity.entity_id })
+    triggerEntityPower(call, entity, !optimistic.on)
   }
 
   return (
@@ -248,20 +250,37 @@ export function MoreInfoFan({ entity, call, formatters }: MoreInfoFanProps) {
           <button
             type="button"
             disabled={unavailable}
+            aria-pressed={optimistic.on}
+            aria-busy={optimistic.pending || undefined}
             aria-label={
               formatters.localize(
-                entity.state === 'on' ? 'ui.card.common.turn_off' : 'ui.card.common.turn_on',
-              ) || (entity.state === 'on' ? 'Turn off' : 'Turn on')
+                optimistic.on ? 'ui.card.common.turn_off' : 'ui.card.common.turn_on',
+              ) || (optimistic.on ? 'Turn off' : 'Turn on')
             }
             title={
-              formatters.localize(
-                entity.state === 'on' ? 'ui.card.common.turn_off' : 'ui.card.common.turn_on',
-              ) || (entity.state === 'on' ? 'Turn off' : 'Turn on')
+              optimistic.failed
+                ? (optimistic.error ?? 'Failed to update')
+                : optimistic.pending
+                  ? 'Waiting for Home Assistant…'
+                  : formatters.localize(
+                      optimistic.on ? 'ui.card.common.turn_off' : 'ui.card.common.turn_on',
+                    ) || (optimistic.on ? 'Turn off' : 'Turn on')
             }
             onClick={handleToggle}
-            className="grid size-12 place-items-center rounded-full border border-border text-foreground transition-colors hover:bg-foreground/10 disabled:cursor-not-allowed disabled:opacity-40"
+            className={`grid size-12 place-items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              optimistic.failed
+                ? 'ha-switch-shake border-red-500/75 bg-red-500/20 text-red-500'
+                : 'border-border text-foreground hover:bg-foreground/10'
+            }`}
           >
-            <MdiIcon path={mdiPower} size={22} />
+            {optimistic.pending ? (
+              <span
+                aria-hidden="true"
+                className="size-4 animate-spin rounded-full border-2 border-current/30 border-t-current"
+              />
+            ) : (
+              <MdiIcon path={mdiPower} size={22} />
+            )}
           </button>
         )}
       </div>

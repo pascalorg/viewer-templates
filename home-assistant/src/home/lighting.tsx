@@ -3,6 +3,23 @@ import { useItemLightPool } from '@pascal-app/viewer'
 import { useFrame, useThree } from '@react-three/fiber'
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import * as THREE from 'three'
+import { create } from 'zustand'
+import { type LightingMode, readStore, updateStore } from './storage'
+
+/** The lighting setting (`pascal` or `fast`), kept with the visitor's other preferences (`storage.ts`). */
+export const useLightingMode = create<{ mode: LightingMode; setMode: (mode: LightingMode) => void }>((set) => ({
+  mode: readStore().preferences.lighting,
+  setMode: (mode) => {
+    try {
+      updateStore((store) => {
+        store.preferences.lighting = mode
+      })
+    } catch {
+      // not remembered; holds for this visit
+    }
+    set({ mode })
+  },
+}))
 
 /* The home's lamps, lit for what Home Assistant says and nothing more.
 
@@ -130,7 +147,7 @@ export function LampLights({ keep }: { keep: ReadonlySet<string> }) {
       last.current.at.copy(s.at)
       last.current.dir.copy(s.dir)
       // the lamps are read only when the slots are handed out again, not on every frame
-      held.current = assign(rank(camera, merge(gather())))
+      held.current = assignSlots(held.current, rankGroups(camera, mergeGroups(gather(), s.color), s))
     }
     const dt = Math.min(delta, 0.1)
     held.current.forEach((group, i) => {
@@ -170,55 +187,69 @@ export function LampLights({ keep }: { keep: ReadonlySet<string> }) {
     return lit
   }
 
-  /** Lamps near one another and alike in colour as one light, brightest lamp first (its key names the group). */
-  function merge(lit: Lit[]): Group[] {
-    const groups: (Group & { members: Lit[] })[] = []
-    for (const lamp of [...lit].sort((a, b) => b.intensity - a.intensity)) {
-      const near = groups.find((g) => Math.abs(g.members[0]!.at.y - lamp.at.y) < MERGE_HEIGHT && Math.hypot(g.members[0]!.at.x - lamp.at.x, g.members[0]!.at.z - lamp.at.z) < MERGE && alike(g.members[0]!, lamp))
-      if (near) near.members.push(lamp)
-      else groups.push({ key: lamp.source.key, members: [lamp], at: new THREE.Vector3(), intensity: 0, distance: 0, color: new THREE.Color(0, 0, 0), decay: 2 })
-    }
-    for (const g of groups) {
-      for (const m of g.members) {
-        g.intensity += m.intensity
-        g.at.addScaledVector(m.at, m.intensity)
-        g.color.add(scratch.current.color.set(m.source.color).multiplyScalar(m.intensity))
-      }
-      g.at.divideScalar(g.intensity)
-      g.color.multiplyScalar(1 / g.intensity)
-      const spread = Math.max(...g.members.map((m) => m.at.distanceTo(g.at)))
-      // a group reaches as far as its farthest-reaching lamp, from the farthest lamp
-      const reach = Math.max(...g.members.map((m) => (m.source.distance > 0 ? m.source.distance : Math.sqrt(m.intensity / 0.01))))
-      g.distance = g.members.every((m) => m.source.distance > 0) ? reach + spread : 0
-      g.decay = g.members[0]!.source.decay ?? 2
-    }
-    return groups
-  }
+  return (
+    <>
+      {Array.from({ length: SLOTS }, (_, i) => (
+        <pointLight key={i} castShadow={false} intensity={0} ref={(el) => { lights.current[i] = el }} />
+      ))}
+    </>
+  )
+}
 
-  /** The groups that add most to the view, most first. */
-  function rank(camera: THREE.Camera, groups: Group[]): Group[] {
+/** Soft ceiling per merged group in Pascal mode (before exposure scaling), so a row of downlights doesn't clip over Pascal's room light. */
+const PASCAL_GROUP_CAP = 16
+
+/**
+ * Home Assistant's own light entities under Pascal's daylight lighting.
+ *
+ * Pascal's daylight room system handles catalog lamps (unlinked ones follow its time-of-day
+ * default, linked ones follow Home Assistant on/off through `PascalItemSync`), so Pascal's own
+ * lamp pool stays active (`setBakedCanvas` is never called). That room system is binary on/off in
+ * each model's warm white, so these fixed slots add live brightness dimming, RGB/Kelvin colour,
+ * and room-linked lights, while also tinting linked lamps' glowing bulbs to match Home Assistant.
+ */
+export function PascalHassLights() {
+  const lights = useRef<(THREE.PointLight | null)[]>([])
+  const held = useRef<(Group | null)[]>(Array.from({ length: SLOTS }, () => null))
+  const timer = useRef(0)
+  const last = useRef({ at: new THREE.Vector3(Number.NaN, 0, 0), dir: new THREE.Vector3() })
+  const scratch = useRef({ at: new THREE.Vector3(), dir: new THREE.Vector3(), pos: new THREE.Vector3(), frustum: new THREE.Frustum(), m: new THREE.Matrix4(), sphere: new THREE.Sphere(), color: new THREE.Color() })
+  // private daylight lamp-bulb clones whose emissive colour was tinted to match Home Assistant
+  const tinted = useRef(new Map<THREE.MeshStandardMaterial, THREE.Color>())
+
+  useEffect(() => () => {
+    for (const [mat, original] of tinted.current) mat.emissive.copy(original)
+    tinted.current.clear()
+  }, [])
+
+  useFrame(({ camera, gl }, delta) => {
     const s = scratch.current
-    camera.updateMatrixWorld()
-    s.m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-    s.frustum.setFromProjectionMatrix(s.m)
-    return groups
-      .filter((g) => s.frustum.intersectsSphere(s.sphere.set(g.at, g.distance > 0 ? g.distance : Math.sqrt(g.intensity / 0.01))))
-      .map((g) => ({ g, score: g.intensity / Math.max(g.at.distanceToSquared(s.at), MIN_DISTANCE_SQ) }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, SLOTS)
-      .map(({ g }) => g)
-  }
-
-  /** A group that holds a slot keeps it (no flicker as the order shifts); newcomers take free ones. */
-  function assign(wanted: Group[]): (Group | null)[] {
-    const next = held.current.map((h) => (h && wanted.find((w) => w.key === h.key)) || null)
-    for (const w of wanted) {
-      if (next.some((n) => n?.key === w.key)) continue
-      const free = next.indexOf(null)
-      if (free >= 0) next[free] = w
+    camera.getWorldPosition(s.at)
+    camera.getWorldDirection(s.dir)
+    timer.current -= delta
+    const moved = s.at.distanceTo(last.current.at) > 0.5 || !(s.dir.dot(last.current.dir) > 0.995)
+    if (timer.current <= 0 || moved) {
+      timer.current = REASSIGN
+      last.current.at.copy(s.at)
+      last.current.dir.copy(s.dir)
+      held.current = assignSlots(held.current, rankGroups(camera, mergeGroups(gatherHass(), s.color, PASCAL_GROUP_CAP / Math.max(1, gl.toneMappingExposure)), s))
+      syncBulbTint(tinted.current)
     }
-    return next
-  }
+    const dt = Math.min(delta, 0.1)
+    held.current.forEach((group, i) => {
+      const light = lights.current[i]
+      if (!light) return
+      if (group) {
+        light.position.copy(group.at)
+        light.color.copy(group.color)
+        light.distance = group.distance
+        light.decay = group.decay
+      }
+      const want = group?.intensity ?? 0
+      light.intensity = THREE.MathUtils.lerp(light.intensity, want, Math.min(1, dt * 12))
+      if (want <= 0 && light.intensity < 0.01) light.intensity = 0
+    })
+  }, 0)
 
   return (
     <>
@@ -227,6 +258,100 @@ export function LampLights({ keep }: { keep: ReadonlySet<string> }) {
       ))}
     </>
   )
+}
+
+/** Home Assistant's own lights that are on and whose linked model (if any) is shown on the current floor. */
+function gatherHass(): Lit[] {
+  const lit: Lit[] = []
+  for (const source of ownLamps.values()) {
+    if (source.nodeId && !shown(sceneRegistry.nodes.get(source.nodeId as AnyNodeId))) continue
+    const intensity = source.intensity()
+    const at = new THREE.Vector3()
+    if (intensity > 0 && source.position(at)) {
+      lit.push({ source, at, intensity, hue: hueOf(source.color), reported: source.reportsColour?.() ?? false })
+    }
+  }
+  return lit
+}
+
+/**
+ * Tints each linked lamp's glowing bulb/shade (Pascal's private `daylightLampMaterial` clone) to
+ * its Home Assistant colour when the bulb reports one, and gives back the model's colour otherwise.
+ */
+function syncBulbTint(tinted: Map<THREE.MeshStandardMaterial, THREE.Color>) {
+  const active = new Set<THREE.MeshStandardMaterial>()
+  for (const source of ownLamps.values()) {
+    if (!source.nodeId || !source.reportsColour?.() || source.intensity() <= 0) continue
+    const root = sceneRegistry.nodes.get(source.nodeId as AnyNodeId)
+    if (!root) continue
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (!mesh.isMesh || !mesh.material) return
+      const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      for (const m of list) {
+        const mat = m as THREE.MeshStandardMaterial
+        if (!mat?.userData?.daylightLampMaterial || !mat.emissive) continue
+        if (!tinted.has(mat)) tinted.set(mat, mat.emissive.clone())
+        mat.emissive.set(source.color)
+        active.add(mat)
+      }
+    })
+  }
+  for (const [mat, original] of [...tinted]) {
+    if (active.has(mat)) continue
+    mat.emissive.copy(original)
+    tinted.delete(mat)
+  }
+}
+
+/** Lamps near one another and alike in colour as one light, brightest lamp first (its key names the group). */
+function mergeGroups(lit: Lit[], scratchColor: THREE.Color, softCap?: number): Group[] {
+  const groups: (Group & { members: Lit[] })[] = []
+  for (const lamp of [...lit].sort((a, b) => b.intensity - a.intensity)) {
+    const near = groups.find((g) => Math.abs(g.members[0]!.at.y - lamp.at.y) < MERGE_HEIGHT && Math.hypot(g.members[0]!.at.x - lamp.at.x, g.members[0]!.at.z - lamp.at.z) < MERGE && alike(g.members[0]!, lamp))
+    if (near) near.members.push(lamp)
+    else groups.push({ key: lamp.source.key, members: [lamp], at: new THREE.Vector3(), intensity: 0, distance: 0, color: new THREE.Color(0, 0, 0), decay: 2 })
+  }
+  for (const g of groups) {
+    for (const m of g.members) {
+      g.intensity += m.intensity
+      g.at.addScaledVector(m.at, m.intensity)
+      g.color.add(scratchColor.set(m.source.color).multiplyScalar(m.intensity))
+    }
+    g.at.divideScalar(g.intensity)
+    g.color.multiplyScalar(1 / g.intensity)
+    const spread = Math.max(...g.members.map((m) => m.at.distanceTo(g.at)))
+    // a group reaches as far as its farthest-reaching lamp, from the farthest lamp
+    const reach = Math.max(...g.members.map((m) => (m.source.distance > 0 ? m.source.distance : Math.sqrt(m.intensity / 0.01))))
+    g.distance = g.members.every((m) => m.source.distance > 0) ? reach + spread : 0
+    g.decay = g.members[0]!.source.decay ?? 2
+    if (softCap !== undefined && softCap > 0) g.intensity = softCap * (1 - Math.exp(-g.intensity / softCap))
+  }
+  return groups
+}
+
+/** The groups that add most to the view, most first. */
+function rankGroups(camera: THREE.Camera, groups: Group[], s: { at: THREE.Vector3; frustum: THREE.Frustum; m: THREE.Matrix4; sphere: THREE.Sphere }): Group[] {
+  camera.updateMatrixWorld()
+  s.m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+  s.frustum.setFromProjectionMatrix(s.m)
+  return groups
+    .filter((g) => s.frustum.intersectsSphere(s.sphere.set(g.at, g.distance > 0 ? g.distance : Math.sqrt(g.intensity / 0.01))))
+    .map((g) => ({ g, score: g.intensity / Math.max(g.at.distanceToSquared(s.at), MIN_DISTANCE_SQ) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, SLOTS)
+    .map(({ g }) => g)
+}
+
+/** A group that holds a slot keeps it (no flicker as the order shifts); newcomers take free ones. */
+function assignSlots(prev: (Group | null)[], wanted: Group[]): (Group | null)[] {
+  const next = prev.map((h) => (h && wanted.find((w) => w.key === h.key)) || null)
+  for (const w of wanted) {
+    if (next.some((n) => n?.key === w.key)) continue
+    const free = next.indexOf(null)
+    if (free >= 0) next[free] = w
+  }
+  return next
 }
 
 type Registration = ReturnType<typeof useItemLightPool.getState>['registrations'] extends Map<string, infer R> ? R : never
@@ -257,6 +382,15 @@ export function KeyShadowOnChange() {
   const casters = useRef<THREE.Mesh[]>([])
   const gathered = useRef(-1)
   const signature = useRef(Number.NaN)
+  const lastKey = useRef<THREE.DirectionalLight | null>(null)
+  useEffect(() => () => {
+    // give the key light its normal shadow updates back when leaving fast mode
+    if (lastKey.current) {
+      lastKey.current.shadow.autoUpdate = true
+      lastKey.current.shadow.needsUpdate = true
+      lastKey.current = null
+    }
+  }, [])
   useFrame(({ scene, clock }) => {
     let key: THREE.DirectionalLight | null = null
     for (const child of scene.children) {
@@ -266,6 +400,7 @@ export function KeyShadowOnChange() {
       }
     }
     if (!key) return
+    lastKey.current = key
     const now = clock.elapsedTime
     if (now - gathered.current >= CASTERS_EVERY) {
       gathered.current = now
